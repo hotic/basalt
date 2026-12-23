@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   announce:
-    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    if: github.repository == 'jesdga95/basalt' && (github.event_name == 'workflow_dispatch' || !github.event.release.prerelease)
     runs-on: ubuntu-24.04
     steps:
       # the checker is the workflow's own; the entry is read at the release's tag

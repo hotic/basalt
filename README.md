@@ -1,5 +1,9 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
+> **Fork notice (`hotic/basalt`)**: This fork tracks upstream [`jesdga95/basalt`](https://github.com/jesdga95/basalt) with built-in [Beryl](https://github.com/hotic/beryl) runtime-gated activation (`BGA1-3` / `BGX3`, zero-write `0-ULP` bypass, per-request isolation), cross-request `SharedHistory` suffix drafting, and `sm_100` / `sm_103` build support. Prebuilt Linux and Windows archives (including `basalt.exe`) are published automatically under [Releases](https://github.com/hotic/basalt/releases).
+>
+> Mount a `.bga` sidecar with `BERYL_BGA_PATH=/path/to/model.bga` (Linux) or `$env:BERYL_BGA_PATH = "C:\path\to\model.bga"` (Windows PowerShell). For per-request gating, set `BERYL_PER_REQUEST=1` and pass header `X-Beryl-Gate: 1` or JSON field `"beryl_gate": 1`.
+
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5**. It runs
 on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
 (Arm64, sm_121), with what does not fit in VRAM

@@ -37,6 +37,7 @@ jobs:
   # tag; the checker is the workflow's own, so rebuilding an older release (workflow_dispatch from main) checks it by
   # today's rules, which exempt the entries written before the Summary line.
   changelog:
+    if: github.repository == 'jesdga95/basalt'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

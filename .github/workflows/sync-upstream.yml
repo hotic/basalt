@@ -1,0 +1,90 @@
+name: sync upstream
+
+# Checks jesdga95/basalt daily for new upstream commits or release tags, attempts a clean merge
+# into a sync PR so CI can verify all platforms, and reports conflicts in an issue when manual
+# rebasing is needed.
+on:
+  schedule:
+    - cron: "15 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository != 'jesdga95/basalt'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+
+      - name: Check upstream and open PR or conflict report
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/jesdga95/basalt.git
+          git fetch --tags upstream main
+
+          behind=$(git rev-list --count HEAD..upstream/main)
+          if [ "$behind" -eq 0 ]; then
+            echo "Already up to date with upstream/main."
+            exit 0
+          fi
+
+          up_sha=$(git rev-parse --short upstream/main)
+          up_tag=$(git describe --tags --abbrev=0 upstream/main 2>/dev/null || echo "$up_sha")
+          branch="sync/upstream-${up_tag}"
+          echo "Upstream is ahead by ${behind} commits (latest tag: ${up_tag}, sha: ${up_sha})."
+
+          git checkout -B "$branch" HEAD
+          if git merge --no-edit upstream/main; then
+            git push --force-with-lease origin "$branch"
+            existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --state open --json number --jq '.[0].number // empty')
+            body="Automated merge of \`jesdga95/basalt@main\` (\`${up_sha}\`, latest tag \`${up_tag}\`, ${behind} upstream commits). Once CI passes, merge and push tag \`${up_tag}-beryl.1\` (or run the **beryl release** workflow) to publish prebuilt archives."
+            if [ -n "$existing" ]; then
+              gh pr edit "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+            else
+              gh pr create --repo "$GITHUB_REPOSITORY" \
+                --base main \
+                --head "$branch" \
+                --title "chore: sync upstream ${up_tag} (${up_sha})" \
+                --body "$body"
+            fi
+          else
+            conflicts=$(git diff --name-only --diff-filter=U)
+            git merge --abort || true
+            title="Upstream sync conflict: ${up_tag} (${up_sha})"
+            body=$(
+              UP_SHA="$up_sha" UP_TAG="$up_tag" BEHIND="$behind" CONFLICTS="$conflicts" python3 - <<'PY'
+          import os
+          files = "\n".join(f"- `{line}`" for line in os.environ["CONFLICTS"].splitlines() if line)
+          print(
+              f"Automated merge of `jesdga95/basalt@main` (`{os.environ['UP_SHA']}`, "
+              f"{os.environ['BEHIND']} commits ahead) hit conflicts in:\n\n{files}\n\n"
+              f"Resolve locally and push to `main`, then tag `{os.environ['UP_TAG']}-beryl.1` "
+              "to publish updated archives."
+          )
+          PY
+            )
+            existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --search "Upstream sync conflict: ${up_tag}" --state open --json number --jq '.[0].number // empty')
+            if [ -n "$existing" ]; then
+              gh issue edit "$existing" --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+            else
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+            fi
+          fi

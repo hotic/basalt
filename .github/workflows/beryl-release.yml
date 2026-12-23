@@ -1,0 +1,222 @@
+name: beryl release
+
+# Builds multi-platform Basalt archives with Beryl runtime-gated activation support and publishes
+# them to GitHub Releases. Triggered by pushing a `vX.Y.Z-beryl*` tag or manually via workflow_dispatch.
+on:
+  push:
+    tags:
+      - "v*-beryl*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag matching CMakeLists version (e.g. v0.11.0-beryl.1; blank auto-generates)"
+        required: false
+        type: string
+        default: ""
+      platforms:
+        description: "Target platforms to build"
+        required: false
+        type: choice
+        default: "all"
+        options:
+          - all
+          - x64
+
+permissions:
+  contents: read
+
+concurrency:
+  group: beryl-release-${{ github.ref_name }}-${{ inputs.tag || 'auto' }}
+  cancel-in-progress: false
+
+env:
+  CUDA_VERSION: "13.0.2"
+
+jobs:
+  prepare:
+    if: github.repository != 'jesdga95/basalt'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      ref: ${{ steps.meta.outputs.ref }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PLATFORMS: ${{ inputs.platforms || 'all' }}
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          ver=$(sed -n 's/^project(basalt VERSION \([^ )]*\).*/\1/p' CMakeLists.txt)
+          if [ -z "$ver" ]; then
+            echo "could not parse project version from CMakeLists.txt" >&2
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag="$REF_NAME"
+            ref="refs/tags/$REF_NAME"
+          else
+            tag="${INPUT_TAG:-v${ver}-beryl.${RUN_NUM}}"
+            ref="$SHA"
+          fi
+          case "$tag" in
+            "v${ver}"|"v${ver}-"*) ;;
+            *)
+              echo "tag '$tag' does not match CMakeLists version '$ver' (expected v${ver}-beryl.N)" >&2
+              exit 1
+              ;;
+          esac
+          if [ "$INPUT_PLATFORMS" = "x64" ]; then
+            matrix='{"include":[{"os":"ubuntu-24.04","platform":"linux-x64","cuda_arch":"120","cuda_version":"13.0.2"},{"os":"windows-2022","platform":"windows-x64","cuda_arch":"120","cuda_version":"13.0.2"}]}'
+          else
+            matrix='{"include":[{"os":"ubuntu-24.04","platform":"linux-x64","cuda_arch":"120","cuda_version":"13.0.2"},{"os":"ubuntu-24.04-arm","platform":"linux-arm64","cuda_arch":"121","cuda_version":"13.0.2"},{"os":"windows-2022","platform":"windows-x64","cuda_arch":"120","cuda_version":"13.0.2"},{"os":"windows-11-arm","platform":"windows-arm64","cuda_arch":"121","cuda_version":"13.5.0"}]}'
+          fi
+          printf 'tag=%s\nref=%s\nmatrix=%s\n' "$tag" "$ref" "$matrix" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/toolchain
+        with:
+          cuda-version: ${{ matrix.cuda_version }}
+          cache-key: ${{ matrix.os }}
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_TESTING=OFF
+          -DBASALT_MODELS=all
+          -DBASALT_PYTHON_ENV=OFF
+          -DBASALT_CUDA_RUNPATH=OFF
+          -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.cuda_arch }}
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+
+      - name: Verify every builtin model is registered
+        run: |
+          want=$(sed -n 's/^set(BASALT_BUILTIN_MODELS \(.*\))$/\1/p' cmake/models.cmake | tr ' ' '\n' | sort)
+          have=$(tr -d '\r' < build/generated/builtin_models.inc | sed -n 's/^BASALT_BUILT_MODEL(\(.*\))$/\1/p' | sort)
+          if [ -z "$want" ] || [ "$want" != "$have" ]; then
+            echo "the build registers [${have//$'\n'/ }], not every model [${want//$'\n'/ }]" >&2
+            exit 1
+          fi
+
+      - name: Build
+        run: cmake --build build -j "$(nproc)"
+
+      - name: Package
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: python tools/package_release.py --tag "$TAG" --platform "${{ matrix.platform }}" --out dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: archive-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums and release notes
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -- * > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+          python3 - <<'PY'
+          import os
+          import textwrap
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          commit = os.environ["COMMIT"]
+          notes = textwrap.dedent(f"""\
+              Prebuilt Basalt archives with built-in [Beryl](https://github.com/hotic/beryl) runtime-gated activation (`BGA1-3` / `BGX3`) support, cross-request `SharedHistory` suffix drafting, and `sm_100` / `sm_103` build compatibility.
+
+              - Tag: `{tag}`
+              - Commit: `{commit}`
+
+              ### Quick Usage with a `.bga` Sidecar
+
+              Linux:
+              ```bash
+              BERYL_BGA_PATH=/path/to/model.bga ./bin/basalt serve --config basalt_config.json
+              ```
+
+              Windows PowerShell:
+              ```powershell
+              $env:BERYL_BGA_PATH = "C:\\path\\to\\model.bga"
+              .\\bin\\basalt.exe serve --config basalt_config.json
+              ```
+
+              Per-request toggle (optional): set `BERYL_PER_REQUEST=1` and pass HTTP header `X-Beryl-Gate: 1` (or JSON field `"beryl_gate": 1`).
+
+              > Windows users also need CUDA 13 cuBLAS DLLs (`cublas64_13.dll`, `cublasLt64_13.dll`) on `PATH` or beside `basalt.exe`, as described in the README.
+          """)
+          Path("notes.md").write_text(notes, encoding="utf-8")
+          PY
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --notes-file notes.md --repo "$GITHUB_REPOSITORY"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            gh release create "$TAG" dist/* \
+              --title "Basalt $TAG" \
+              --notes-file notes.md \
+              --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" dist/* \
+              --target "$SHA" \
+              --title "Basalt $TAG" \
+              --notes-file notes.md \
+              --repo "$GITHUB_REPOSITORY"
+          fi
