@@ -44,13 +44,13 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::
     window_layers(m, T, st.dacc, [&](int il) {
         const Layer& L = w.layers[(size_t) il];
         if (L.kind == Mixer::Gdn) {
-            win_gdn(m, st, L, m.gdn_index[(size_t) il], T, s, tree ? tree->parent : nullptr);
+            win_gdn(m, st, L, il, m.gdn_index[(size_t) il], T, s, tree ? tree->parent : nullptr);
         } else {
             const int ai = m.attn_index[(size_t) il];
-            win_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], st.far_kv[(size_t) ai],
+            win_attn(m, L, il, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], st.far_kv[(size_t) ai],
                      tree ? tree->mask : nullptr);
         }
-        win_ffn(m, L, T, s);
+        win_ffn(m, L, il, T, s);
     }, s);
     if (m.lb > 0) return;   // the second card of a split has no head
     const bool need_xn = st.hid != nullptr || !on_wg(w.head.type);
@@ -80,6 +80,10 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     cudaMemcpyAsync(b.pos0, first, sizeof first, cudaMemcpyHostToDevice, s);
     if (tokens) cudaMemcpyAsync(b.tok, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     cudaMemcpyAsync(b.pos, pos3, (size_t) T * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    if (kernels::gated_ablation().loaded() && b.bga2_gate != nullptr) {
+        std::vector<uint8_t> gbuf((size_t) T, st.bga2_gate);
+        cudaMemcpyAsync(b.bga2_gate, gbuf.data(), (size_t) T, cudaMemcpyHostToDevice, s);
+    }
     // a one-row window writes the other state buffer (st.alt_ready); the graph is the one of the buffer in use
     st.alt_ready = T == 1 && st.gdn_alt != nullptr;
     st.rec_row = 0;   // a lone window's GDN rows from the window scratch's first row

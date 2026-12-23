@@ -118,11 +118,11 @@ public:
     // session_write.cpp
     std::vector<CardFacts> card_facts() override;
     bool capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
-                 const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
+                 const std::vector<ConvCheckpoint>& cks, bool cvec, bool bga2, std::string& e,
                  basalt::core::ConversationSegmentPool* pool = nullptr, bool reuse_restored = false);
     bool slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& cks, bool merge_solo, size_t warm_credit = 0);
     bool write_from_session(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
-                            const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e, bool* failed = nullptr);
+                            const std::vector<ConvCheckpoint>& cks, bool cvec, bool bga2, std::string& e, bool* failed = nullptr);
     bool writes_beside(const basalt::core::ConversationSource& src) const;
     /// Writing between the slots' windows (write_beside): the most the write goes on before they run.
     static constexpr std::chrono::milliseconds kBesideWriteGap{100};
@@ -134,7 +134,7 @@ public:
     /// `refused_before`, when asked for, says whether the write was refused before it began - nothing written, no
     /// admission spent - which is what lets a park ask the route it did not take (park_asks_other_route).
     bool write_streamed(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
-                        const std::vector<ConvCheckpoint>& cks, bool cvec, basalt::core::ConversationFloor floor,
+                        const std::vector<ConvCheckpoint>& cks, bool cvec, bool bga2, basalt::core::ConversationFloor floor,
                         const char* what, std::string& e,
                         bool say = true, bool* failed = nullptr, bool* refused_before = nullptr);
     bool park_current(size_t held, int64_t kept) override;
@@ -190,6 +190,7 @@ public:
     /// The model's lookup fill cap (ModelSession::lookup_fill_cap): the proposals a wide window's prompt lookup may
     /// carry to replace a drafter's launch.
     int lookup_fill_cap() const { return sessions_[0]->lookup_fill_cap(); }
+    basalt::spec::SharedHistory shared_history[2];   ///< [0]: stock/default, [1]: BGA isolated ring
     std::optional<basalt::spec::SuffixDrafter> sfx;
     FILE* draft_log();
 private:
@@ -266,7 +267,7 @@ public:
     void stamp_before_commit() {}
     bool commit(int keep, std::string& e, int phase);
     void on_token(int32_t tok) {
-        if (rt_.sfx) rt_.sfx->append(tok);
+        if (rt_.sfx) rt_.sfx->append_output(tok);
     }
     void count_round() {}
     // The next window's drafts start before this window's tokens go out, which run in their shadow.
@@ -370,6 +371,7 @@ private:
     Flow make_room() override;
     bool release_room() override;
     void set_cvec() override { rt_.session().set_control_vector(want_cvec); }
+    bool apply_session_bga2(bool on) override { return rt_.session().set_bga2_gate(on); }
     bool checkpoint_mount(const ConvCheckpoint& c) override;
     Flow set_sampling() override;
     Flow read_to(int64_t to) override;

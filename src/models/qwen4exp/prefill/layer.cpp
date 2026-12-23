@@ -7,6 +7,8 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
+#include "basalt/prefill/act_capture.hpp"
+#include "basalt/kernels/gated_ablation.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
@@ -154,6 +156,14 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         } else {
             if (!moe(l, v)) return false;
         }
+        if (half == 1 && m.comb.Dm != nullptr && (act_capture_enabled() || basalt::kernels::gated_ablation().covers(l, 1))) {
+            moe_combine16(m.comb.Dm, m.comb.slot, m.comb.w, m.comb.shared, m.comb.sg, m.bo, T, m.comb.k, m.cs);
+            m.comb.Dm = nullptr;
+        }
+        if (act_capture_enabled())
+            act_capture_site_bf16(l, half, m.bo, m.mixed_bf, half == 0 ? nullptr : m.mixed32(T, m.cs), c0, T, n, g.n_layers, N, m.cs);
+        if (basalt::kernels::gated_ablation().covers(l, half))
+            basalt::kernels::gated_ablation_bo_bf16(m.bo, l, half, T, N, m.cs, owner.bga2_gate_dev());
         // ---- the hyper-connection write of this half; fused with the next half's read when nothing else touches R
         // in between (not the stage's last half, not before the PLE block of layer 1, not under a control vector)
         const int64_t nl = half == 0 ? l : l + 1;

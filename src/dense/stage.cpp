@@ -13,6 +13,7 @@
 // last chunk, in order.
 // Without GPU-to-GPU access every copy goes card -> page-locked RAM -> card, each on a copy stream beside the reads.
 #include "stage_internal.hpp"
+#include "basalt/kernels/gated_ablation.hpp"
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/staged_copy.hpp"
@@ -144,6 +145,7 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
         lw.dflash = {};
         model = make_model(g, lw, o, err);
         if (!model) return false;
+        if (!kernels::gated_ablation_replicate(err)) return false;
         model->home = main.home;   // products plan as the card that holds layer 0, not as this stage's parent
         model->w.dflash.window = bd.window;
         model->w.dflash.target_layers = bd.target_layers.empty() ? targets : bd.target_layers;

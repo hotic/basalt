@@ -555,7 +555,7 @@ int run_prompt_parts_test() {
     {
         // another slot's start of a prompt: a decoding slot's turn checkpoint, the cells below it unchanged
         struct FakeSlot {
-            bool active = false, cached = false, cvec = true;
+            bool active = false, cached = false, cvec = true, bga2 = false;
             std::vector<int32_t> ids, imgs;
             std::vector<FakeCk> checks;
         };

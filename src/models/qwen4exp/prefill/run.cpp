@@ -1,4 +1,6 @@
 #include "run.hpp"
+#include "basalt/prefill/act_capture.hpp"
+#include "basalt/kernels/gated_ablation.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/device_copy.hpp"
@@ -69,6 +71,18 @@ bool Prefill::Run::execute() {
     if (m.tp_sync != nullptr && basalt::kernels::tp_sync_timed_out(*m.tp_sync)) {
         err = "tensor mode: prefill link is aborted and must be recovered before reuse";
         return false;
+    }
+    act_capture_begin_prompt(n, LB, g.n_layers, g.n_embd);
+    if (basalt::kernels::gated_ablation().loaded()) {
+        if (owner.bga2_gate_cap_ < m.T) {
+            if (owner.bga2_gate_dev_) cudaFree(owner.bga2_gate_dev_);
+            owner.bga2_gate_dev_ = nullptr;
+            owner.bga2_gate_cap_ = 0;
+            if (cudaMalloc(&owner.bga2_gate_dev_, (size_t) m.T) == cudaSuccess)
+                owner.bga2_gate_cap_ = m.T;
+        }
+        if (owner.bga2_gate_dev_)
+            cudaMemsetAsync(owner.bga2_gate_dev_, owner.bga2_gate_host_, (size_t) std::min(n, m.T), m.cs);
     }
     if (m.hist_on && !rows_in_place) m.hist_tokens += n;   // a kept chunk's tokens counted in the run that kept it
     // the MMQ row table lives in the borrowed cache slots, which the refill after a prompt overwrites with experts:

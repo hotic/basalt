@@ -19,6 +19,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/log.hpp"
+#include "basalt/kernels/gated_ablation.hpp"
 #include "basalt/platform/file.hpp"
 
 #include <cuda_runtime.h>
@@ -328,6 +329,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     if (fd_ < 0) return {model::Status::Error, "gemma4: cannot open " + path};
     const int file = reads.file_fd(fd_);
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "gemma4: " + e}; };
+    if (!kernels::gated_ablation_load_env(g.n_layers, g.n_embd, err)) return fail(err);
     const int64_t E = g.n_embd, V = g.n_vocab;
 
     // the token embedding: BF16 rows in mapped host memory, gathered by the card (or in VRAM when host pinning fails,

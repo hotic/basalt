@@ -15,8 +15,10 @@ void SessionRequest::decode_state_begin() {
     drafts_.assign((size_t) std::max<int64_t>(max_window(), n - fold_p0), 0);
     conf_.assign((size_t) max_window(), 0.0f);
     sbuf_.assign((size_t) max_lookup_window(), 0);
-    if (rt_.sfx && (!in_slot || solo_req))
+    if (rt_.sfx && (!in_slot || solo_req)) {
+        rt_.sfx->attach_shared(&rt_.shared_history[want_bga2 ? 1 : 0]);
         rt_.sfx->sync(ids32.data(), ids32.size());
+    }
 }
 
 void SessionRequest::decode_stats_begin() {
@@ -129,6 +131,7 @@ bool SessionRequest::run_window(int T, int e0, int&) {
     const bool tail_only = e0 == T - 1 && T > 1 && req_logprobs < 0 && (gguard == nullptr || !gguard->on()) &&
                            !script_guard.on && ppl == nullptr;
     d.drawn_drafts = own_drafts_ && e0 == 0 && ppl == nullptr && T > 1;
+    d.bga2_gate = want_bga2 ? 1u : 0u;
     if (tail_only) d.next_token = &outv[(size_t) e0];
     else (T > 1 ? d.row_tokens : d.next_token) = outv.data();
     d.sampling = &req_sp;
@@ -257,10 +260,12 @@ void SessionRequest::slot_init(BSlot& sl) {
     }
     // The slot's lookup history is the conversation followed by the first token.
     if (!rt_.lookup_on()) return;
-    if (!sl.sfx)
+    if (!sl.sfx) {
         sl.sfx = std::make_unique<basalt::spec::SuffixDrafter>(std::max(1, runtime_.o.suffix_draft), 64,
                                                                (size_t) runtime_.o.max_context + 4096,
                                                                rt_.lookup_fill_cap());
+    }
+    sl.sfx->attach_shared(&rt_.shared_history[want_bga2 ? 1 : 0]);
     sl.sbuf = std::move(sbuf_);
     const auto* prepared = runtime_.admit_slot == 0 && rt_.o.batch == 1 && rt_.sfx ? &*rt_.sfx : nullptr;
     sl.sfx->sync_and_append(runtime_.live.data(), runtime_.live.size(), x, prepared);

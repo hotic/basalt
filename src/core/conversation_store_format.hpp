@@ -149,9 +149,9 @@ private:
 
 uint64_t key_from_ids_hash(uint64_t ids_hash, size_t n, const std::vector<ConversationImageKey>& imgs);
 
-uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImageKey>& imgs, bool cvec);
+uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImageKey>& imgs, bool cvec, bool bga2 = false);
 
-uint64_t key_of(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec);
+uint64_t key_of(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec, bool bga2 = false);
 
 // the images of `all` that start before `tokens`
 std::vector<ConversationImageKey> imgs_below(const std::vector<ConversationImageKey>& all, int64_t tokens);
@@ -303,6 +303,7 @@ struct ConversationStore::Entry {
     int64_t mtime = 0;                        ///< last written or read, by any process (the file's write time)
     bool mine = true;                         ///< written under this identity (others count for the budget only)
     bool cvec = true;
+    bool bga2 = false;
     std::vector<int32_t> ids;                 ///< live tokens
     std::vector<ConversationImageKey> imgs;   ///< live pictures
     std::vector<int64_t> checks;              ///< checkpoint lengths, in stored order

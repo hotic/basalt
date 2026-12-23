@@ -72,6 +72,12 @@ template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.as
 __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((rr & 7) << 4)); }
 
 // B's type: E4M3, or E2M1 (a code in bits 5..2 of each byte, the rest zero).
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1200 || defined(BASALT_FORCE_SM103_MMA))
+__device__ __forceinline__ float ue8m0_to_f32_sm103(unsigned b) {
+    return b == 0u ? 0.0f : __uint_as_float(b << 23);
+}
+#endif
+
 template <int KS, bool BF4 = false>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                           unsigned sfb) {
@@ -85,12 +91,33 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                        "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(scale_byte), "h"(scale_lane));
-    } else
+    } else {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 1200 || defined(BASALT_FORCE_SM103_MMA))
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                     : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+        const int lane = threadIdx.x & 31;
+        const int g = lane >> 2, t = lane & 3;
+        const unsigned sa_lo_b = (__shfl_sync(0xffffffffu, sfa, g * 4 + 0) >> (8 * KS)) & 0xffu;
+        const unsigned sa_hi_b = (__shfl_sync(0xffffffffu, sfa, g * 4 + 1) >> (8 * KS)) & 0xffu;
+        const unsigned sb_e_b  = (__shfl_sync(0xffffffffu, sfb, (2 * t) * 4) >> (8 * KS)) & 0xffu;
+        const unsigned sb_o_b  = (__shfl_sync(0xffffffffu, sfb, (2 * t + 1) * 4) >> (8 * KS)) & 0xffu;
+        const float sa_lo = ue8m0_to_f32_sm103(sa_lo_b), sa_hi = ue8m0_to_f32_sm103(sa_hi_b);
+        const float sb_e = ue8m0_to_f32_sm103(sb_e_b), sb_o = ue8m0_to_f32_sm103(sb_o_b);
+        c[0] = fmaf(d0, sa_lo * sb_e, c[0]);
+        c[1] = fmaf(d1, sa_lo * sb_o, c[1]);
+        c[2] = fmaf(d2, sa_hi * sb_e, c[2]);
+        c[3] = fmaf(d3, sa_hi * sb_o, c[3]);
+#else
         asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
                      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                        "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+#endif
+    }
 }
 
 // ---------------------------------------------------------------------------------------- planning & quantizer

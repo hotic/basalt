@@ -13,6 +13,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/log.hpp"
+#include "basalt/kernels/gated_ablation.hpp"
 #include "models/deepseek41/session.hpp"
 #include "basalt/ggml/ggml.h"
 
@@ -157,6 +158,12 @@ public:
             s.set_card(was);
         }
     };
+    bool set_bga2_gate(bool on) override {
+        bga2_gate_ = on ? 1 : 0;
+        if (prefill_) prefill_->set_bga2_gate(on);
+        return true;
+    }
+
     model::Result decode_window(const model::DecodeRequest& r) override;
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
@@ -423,6 +430,8 @@ private:
     std::unique_ptr<Prefill> prefill_;
     bool short_prompt_ = false;   // prefill_ is a short read's and stays between reads
     bool in_prompt_ = false;      // a multi-chunk prompt is in flight (more chunks follow)
+    uint8_t bga2_gate_ = 1;
+    uint8_t* bga2_gate_dev_[2] = {nullptr, nullptr};
     int reopen_plan_ = 0;         // a read closed between its chunks for the windows: the tokens its path was planned for
     std::unique_ptr<VisionEncoder> vis_;
     int vis_merge_ = 3, vis_min_pixels_ = 0;

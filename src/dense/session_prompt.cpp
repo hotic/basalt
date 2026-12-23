@@ -14,7 +14,16 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (!split_read(m_, st_, r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) return fail(err);
         return {};
     }
-    if (m_.prompt_split) {   // a long prompt across the cards (the prompt split)
+    const bool capturing = prefill::act_capture_enabled();
+    if (capturing) {
+        if (r.pos == 0) prefill::act_capture_begin_prompt(r.n_tokens, 0, m_.g.n_layers, m_.g.n_embd);
+        st_.cap_prompt_n = r.pos + r.n_tokens;
+    }
+    struct CapReset {
+        SessionState& st;
+        ~CapReset() { st.cap_prompt_n = 0; }
+    } cap_reset{st_};
+    if (m_.prompt_split && !capturing) {   // a long prompt across the cards (the prompt split)
         std::string err;
         if (prompt_split_read(*m_.prompt_split, m_, st_, r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) return {};
         if (!err.empty()) return fail(err);

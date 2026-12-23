@@ -6,6 +6,8 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/kernels/gated_ablation.hpp"
+#include "basalt/prefill/act_capture.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/museglimmer/model.hpp"
@@ -315,7 +317,24 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
             fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
         }
-        add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
+        const bool on_main = m.card_of(l) == 0;
+        const bool cap = on_main && cap_prompt_n_ > 0 && prefill::act_capture_enabled();
+        const auto& ga = bk::gated_ablation();
+        const bool fused_ok = !cap && ga.axis_modes == 0 && !ga.has_agg_gates && ga.stage_masks == bk::kBgaStageMasksAll &&
+                              ga.n_axes <= 4;
+        const bool bga0 = on_main && bga2_on_ && ga.covers(l, 0);
+        if (bga0 && fused_ok) {
+            const auto dt = bk::gated_ablation_device_tables();
+            const FusedBga fb{dt.params, dt.dir, dt.det, dt.state, nullptr, 2 * l};
+            add_norm_bga_fused(x_, tmp_, w.post_attn, g.post_eps, fb, rows, E, st);
+        } else if (cap || bga0) {
+            post_norm_copy(tmp_, w.post_attn, g.post_eps, qg_, rows, E, false, st);
+            if (cap) prefill::act_capture_site(l, 0, qg_, nullptr, x_, pos0, rows, cap_prompt_n_, g.n_layers, E, st);
+            if (bga0) bk::gated_ablation_bo(qg_, l, 0, rows, E, st);
+            add_norm_bga(x_, tmp_, qg_, w.post_attn, g.post_eps, nullptr, g.rms_eps, nullptr, nullptr, rows, E, false, st);
+        } else {
+            add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
+        }
         if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
             stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
             mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
@@ -336,11 +355,27 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         } else {
             throw std::runtime_error("museglimmer prompt: mixed STQ and NVFP4 within one layer's MLP is not supported");
         }
-        FfnEnd fe;
-        fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
         const bool next_stq = (l + 1 < g.n_layers) && (mx8 || m.layer(l + 1).stq_qgkv.blob != nullptr);
-        if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
-        ffn_end(fe, rows, E, st);
+        const bool bga1 = on_main && bga2_on_ && ga.covers(l, 1);
+        if (bga1 && fused_ok) {
+            FfnEnd fe;
+            fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
+            if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
+            const auto dt = bk::gated_ablation_device_tables();
+            const FusedBga fb{dt.params, dt.dir, dt.det, dt.state, nullptr, 2 * l + 1};
+            ffn_end_bga_fused(fe, fb, rows, E, st);
+        } else if (cap || bga1) {
+            post_norm_copy(mlp_, w.post_ffw, g.post_eps, qg_, rows, E, true, st);
+            if (cap) prefill::act_capture_site(l, 1, qg_, nullptr, x_, pos0, rows, cap_prompt_n_, g.n_layers, E, st);
+            if (bga1) bk::gated_ablation_bo(qg_, l, 1, rows, E, st);
+            add_norm_bga(x_, mlp_, qg_, w.post_ffw, g.post_eps, next_stq ? m.layer(l + 1).attn_norm : nullptr, g.rms_eps,
+                         nullptr, next_stq ? tmp_ : nullptr, rows, E, true, st);
+        } else {
+            FfnEnd fe;
+            fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
+            if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
+            ffn_end(fe, rows, E, st);
+        }
         if (l + 1 < g.n_layers && !next_stq) attn_input(l + 1);
         for (int j = 0; j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);

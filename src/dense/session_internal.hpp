@@ -13,6 +13,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
+#include "basalt/prefill/act_capture.hpp"
 #include "basalt/program/expert_spill.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 #include "basalt/vision/preprocess.hpp"
@@ -66,6 +67,12 @@ public:
     Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                        int count) override;
     Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override;
+    bool set_bga2_gate(bool on) override {
+        const uint8_t g = on ? 1 : 0;
+        for (SessionState* p = &st_; p != nullptr; p = p->peer.get()) p->bga2_gate = g;
+        return true;
+    }
+
     // session_decode.cpp
     Result decode_window(const model::DecodeRequest& r) override;
 

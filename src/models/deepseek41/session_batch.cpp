@@ -66,6 +66,18 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     const size_t n = (size_t) g_.n_embd;
     ToCard c0(*this, 0);   // the rows feed layer 0, which the first card runs: with a split they ride its stream
     const cudaStream_t st = split_ ? stream_ : (cudaStream_t) v.stream;
+    if (basalt::kernels::gated_ablation().loaded()) {
+        std::vector<uint8_t> g((size_t) v.w.rows, 1);
+        for (int i = 0; i < v.n; ++i) {
+            const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+            std::memset(g.data() + sg.row0, v.reqs[i].bga2_gate, (size_t) sg.rows);
+        }
+        for (int c = 0; c < nc_; ++c) {
+            if (!bga2_gate_dev_[c]) continue;
+            const core::OnDevice on_c(m_.card_device(c));
+            cudaMemcpyAsync(bga2_gate_dev_[c], g.data(), g.size(), cudaMemcpyHostToDevice, stream_on(c));
+        }
+    }
     for (int i = 0; i < v.n; ++i) {
         const Session* s = static_cast<const Session*>(v.ss[i]);
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
@@ -239,6 +251,8 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
     for (int il = il_lo; il < il_hi; ++il) {
         const bool expand = il > 0 && !(split_ && il == xcut_);   // the previous layer's expansion into x_, on its own card
         if (allow_cross_stage && split_ && il == xcut_) {   // card 0's part ends here: its last expansion lands on card 0, then the rows cross
+            if (basalt::kernels::gated_ablation().covers(xcut_ - 1, 1))
+                basalt::kernels::gated_ablation_bo(ffn_sum_, xcut_ - 1, 1, R, (int64_t) n, st, bga2_gate_dev_[card_]);
             hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, st);
             if (!hand_off_rows(R)) return false;
             if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));   // the last staging has read the head's rows
@@ -250,7 +264,11 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                     if (!carry_feature_slots(*seg(i), rows(i), 0, head_)) return false;
         }
         const size_t card = m_.card_of(il);   // the follower sessions' rows on the card that runs this layer
-        if (expand) hc_post(ffn_sum_, x2_, coef_f_[(il - 1) & 1], kHcCoef, R, (int) n, x_, st);
+        if (expand) {
+            if (basalt::kernels::gated_ablation().covers(il - 1, 1))
+                basalt::kernels::gated_ablation_bo(ffn_sum_, il - 1, 1, R, (int64_t) n, st, bga2_gate_dev_[card_]);
+            hc_post(ffn_sum_, x2_, coef_f_[(il - 1) & 1], kHcCoef, R, (int) n, x_, st);
+        }
         for (size_t k = 0; k < en.layers.size(); ++k) {
             if (en.layers[k] != il) continue;
             const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
@@ -310,6 +328,8 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             if (!op_[card]->attention_rows(il, v.n, segs, r0, nr, R, wpos[card], normed_, attn_out_, st, err_)) return false;
         }
         DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
+        if (basalt::kernels::gated_ablation().covers(il, 0))
+            basalt::kernels::gated_ablation_bo(attn_out_, il, 0, R, (int64_t) n, st, bga2_gate_dev_[card_]);
         hc_post(attn_out_, x_, coef_a_, kHcCoef, R, (int) n, x2_, st);
         DS_CUDA(cudaEventRecord(mix_ev_[2], stream_));
         DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[2], 0));
@@ -394,6 +414,8 @@ bool Session::batch_layers(const model::BatchView& v) {
     set_card(0);
     if (!batch_layers_range(v, 0, g_.n_layers, /*allow_cross_stage=*/true)) return false;
     void* st = stream_;
+    if (basalt::kernels::gated_ablation().covers(g_.n_layers - 1, 1))
+        basalt::kernels::gated_ablation_bo(ffn_sum_, g_.n_layers - 1, 1, R, (int64_t) n, st, bga2_gate_dev_[card_]);
     hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
     hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
     rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
@@ -408,6 +430,8 @@ bool Session::batch_layers_stage0(const model::BatchView& v) {
     const int R = v.w.rows;
     set_card(0);
     if (!batch_layers_range(v, 0, xcut_, /*allow_cross_stage=*/false)) return false;
+    if (basalt::kernels::gated_ablation().covers(xcut_ - 1, 1))
+        basalt::kernels::gated_ablation_bo(ffn_sum_, xcut_ - 1, 1, R, (int64_t) n, stream_, bga2_gate_dev_[card_]);
     hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, stream_);
     if (!hand_off_out(R)) return false;
     op_[0]->end_window();
@@ -422,6 +446,8 @@ bool Session::batch_layers_stage1(const model::BatchView& v) {
     if (!hand_off_in(R)) return false;
     if (!batch_layers_range(v, xcut_, g_.n_layers, /*allow_cross_stage=*/false)) return false;
     void* st = stream_;
+    if (basalt::kernels::gated_ablation().covers(g_.n_layers - 1, 1))
+        basalt::kernels::gated_ablation_bo(ffn_sum_, g_.n_layers - 1, 1, R, (int64_t) n, st, bga2_gate_dev_[card_]);
     hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
     hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
     rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);

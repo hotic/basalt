@@ -31,6 +31,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t F, bool mlp_nvfp4, int64_t
     s.attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)));   // (attn_rows' groups)
     s.blog = blog ? f(R * g.n_vocab) : nullptr;   // a batch window's logits (the side scratch reads prompts: no head)
     s.io = (int32_t*) a(2 * R * 4);
+    s.bga2_gate = (uint8_t*) a((size_t) ((R + 15) & ~15));
     mlp_workspace(g, F, mlp_nvfp4, s.ws.partial_floats, s.ws.tickets_n);
     if (s.ws.tickets_n) {
         s.ws.partial = f((int64_t) s.ws.partial_floats);

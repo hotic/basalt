@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "cpu_warm.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
 #include "basalt/core/diag.hpp"
@@ -24,6 +25,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -291,6 +293,13 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         }
     }
     if (ar_on()) ar_handoff();
+    const char* no_bw = std::getenv("BASALT_NO_BATCH_WARM");
+    const bool batch_warm_on = dm && dm_->warm != nullptr && warm_pool_ != nullptr &&
+                               !(no_bw != nullptr && no_bw[0] == '1' && no_bw[1] == '\0');
+    struct WarmGuard {
+        basalt::kernels::cpu::ExpertPool* p;
+        ~WarmGuard() { if (p != nullptr) p->idle_stop(); }
+    } warm_guard{batch_warm_on ? warm_pool_ : nullptr};
     for (int64_t k = 0; k < steps; ++k) {
         const int64_t l = lb_ + k;
         const uint32_t want = (uint32_t) (k + 1);
@@ -321,11 +330,14 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         }
         basalt::platform::load_fence();   // the ring was seen: what it covers is read after it
         const Clock::time_point b = Clock::now();
+        if (batch_warm_on) warm_pool_->idle_signal_stop();
         cur_layer_ = want - 1;
         set_plan_slot();
         progress_at("verify batch: the CPU experts of layer", l);
         if (dm) {   // the ring's own rows and tiers: the pool computes the CPU's entries only
             const basalt::kernels::DmRing& Rg = dm_->h_ring[k];
+            if (batch_warm_on && dm_->warm->stats_on)
+                warm_record_actual(*dm_->warm, (int) l, Rg.ids, Rg.kind, R * (int) ss_->k);
             sink_.ext_kind = Rg.kind;
             if (pool != nullptr) pool(user, dm_->h_x + (size_t) k * dm_->x_stride, Rg.ids, R, ss_->k, h_ymiss_, l);
             sink_.ext_kind = nullptr;
@@ -344,9 +356,25 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
             raise_flag(h_flagB_, want);
         }
         *flag = want;
+        if (batch_warm_on && l + 1 < le_) {
+            CpuWarm& w = *dm_->warm;
+            warm_pool_->idle_stop();
+            w.layer = (int) (l + 1);
+            w.n_tok = std::min(R, (int) basalt::kernels::kVerifyDmMaxRows);
+            w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
+            w.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
+            w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
+            w.arrive.store(0, std::memory_order_relaxed);
+            w.ready.store(0, std::memory_order_relaxed);
+            w.ccd_claim[0].store(0, std::memory_order_relaxed);
+            w.ccd_claim[1].store(0, std::memory_order_relaxed);
+            w.n_blobs = 0;
+            warm_pool_->idle_start(&warm_job, &w, 2 * warm_pool_->active_workers());
+        }
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }
+    if (batch_warm_on) warm_pool_->idle_stop();
     // the sampling is queued behind the window's graph before the host waits for it: the picks' launches overlap the graph's
     // tail instead of following its wait (the stream orders them; a window that fails is discarded whole, its picks with it)
     const bool tail_sample = le_ >= g.n_layers;

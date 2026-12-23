@@ -150,7 +150,7 @@ size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_conte
     const size_t W = (size_t) rows, H = (size_t) g.n_embd, AQ = (size_t) g.n_head * g.head_dim;
     size_t f = 4 * W * H + W * g.value_width() + W * (2 * AQ + 2 * (size_t) g.n_kv * g.head_dim + 3 * AQ) + 3 * W * g.n_ff;
     if (g.attn_layers() > 0) f += kernels::gqa_decode_scratch_floats(max_context, rows, g.n_head);
-    f += W * (2 * (size_t) g.conv_channels() + 2 * (size_t) g.gdn_v_heads) + (sizeof(BatchTable) + 3) / 4;
+    f += W * (2 * (size_t) g.conv_channels() + 2 * (size_t) g.gdn_v_heads) + (sizeof(BatchTable) + 3) / 4 + (W + 3) / 4 + 64;
     f += (std::max<size_t>(1, (size_t) g.attn_layers()) * W * sizeof(kernels::AttnSegKv) + 3) / 4;
     f += (size_t) g.gdn_layers() * W * (2 * (size_t) g.conv_channels() + 2 * (size_t) g.gdn_v_heads);   // the rows until their commit
     f += W * 2 * H + kernels::row_logprobs_scratch_floats(rows, g.n_vocab) + W * g.value_width() + W * (size_t) g.n_vocab +
@@ -748,6 +748,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     }
     b.btab = a.take<BatchTable>(1);
     b.attn_kv = a.take<kernels::AttnSegKv>(std::max<size_t>(1, (size_t) m->n_attn) * W);
+    b.bga2_gate = a.take<uint8_t>(W);
     if (!b.bounds || !b.btab || !b.attn_kv) {
         err = o.arch + ": the decode scratch does not fit its arena";
         return nullptr;

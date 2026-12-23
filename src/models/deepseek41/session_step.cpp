@@ -159,6 +159,8 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
         return false;
     dump("attn_out", il, pos, attn_out_, n * sizeof(float));
     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
+    if (basalt::kernels::gated_ablation().covers(il, 0))
+        basalt::kernels::gated_ablation_bo(attn_out_, il, 0, T, (int64_t) n, st, bga2_gate_dev_[card_]);
     hc_post(attn_out_, x_, coef_a_, kHcCoef, T, (int) n, x2_, st);
     dump("hc_attn_post", il, pos, x2_, 4 * n * sizeof(float));
 
@@ -202,6 +204,8 @@ bool Session::enqueue_tail(int il, int64_t pos, void* st, int T) {
         dump("ffn_shexp", il, pos, sh_out_, n * sizeof(float));
         add(moe_out_, sh_out_, ffn_sum_, (int) n, st);
     }
+    if (basalt::kernels::gated_ablation().covers(il, 1))
+        basalt::kernels::gated_ablation_bo(ffn_sum_, il, 1, T, (int64_t) n, st, bga2_gate_dev_[card_]);
     hc_post(ffn_sum_, x2_, coef_f_[il & 1], kHcCoef, T, (int) n, x_, st);
     dump("l_out", il, pos, x_, 4 * n * sizeof(float));
     return true;

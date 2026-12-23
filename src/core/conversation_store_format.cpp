@@ -190,12 +190,13 @@ uint64_t key_from_ids_hash(uint64_t ids_hash, size_t n, const std::vector<Conver
     return h;
 }
 
-uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImageKey>& imgs, bool cvec) {
-    return key_from_ids_hash(conversation_store_hash(ids, n * sizeof(int32_t), cvec ? 1 : 2), n, imgs);
+uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImageKey>& imgs, bool cvec, bool bga2) {
+    const uint64_t seed = (cvec ? 1ull : 2ull) + (bga2 ? 2ull : 0ull);
+    return key_from_ids_hash(conversation_store_hash(ids, n * sizeof(int32_t), seed), n, imgs);
 }
 
-uint64_t key_of(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec) {
-    return key_of(ids.data(), ids.size(), imgs, cvec);
+uint64_t key_of(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec, bool bga2) {
+    return key_of(ids.data(), ids.size(), imgs, cvec, bga2);
 }
 
 // the images of `all` that start before `tokens`
@@ -265,6 +266,7 @@ ConversationSource image_source(const SavedConversation& img) {
     s.layer_lo = img.layer_lo;
     s.layer_hi = img.layer_hi;
     s.cvec = img.cvec;
+    s.bga2 = img.bga2;
     s.ids = &img.live.ids;
     s.imgs = &img.live.imgs;
     for (const auto& c : img.checkpoints) s.checkpoints.push_back(&c);

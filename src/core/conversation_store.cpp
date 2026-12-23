@@ -190,7 +190,7 @@ std::unique_ptr<ConversationStore::Entry> ConversationStore::index_file(const ba
             }
             ok = end == Read::kDone;
         }
-        ok = ok && key_of(e->ids, e->imgs, e->head.cvec != 0) == e->head.key;
+        ok = ok && key_of(e->ids, e->imgs, (e->head.cvec & 1u) != 0, (e->head.cvec & 2u) != 0) == e->head.key;
         for (int64_t c : e->checks) ok = ok && c > 0 && c <= e->head.n_ids;
     }
     if (!ok) {
@@ -198,7 +198,8 @@ std::unique_ptr<ConversationStore::Entry> ConversationStore::index_file(const ba
         return nullptr;
     }
     e->key = e->head.key;
-    e->cvec = e->head.cvec != 0;
+    e->cvec = (e->head.cvec & 1u) != 0;
+    e->bga2 = (e->head.cvec & 2u) != 0;
     for (uint64_t k : e->blocks) e->refs.push_back(part_name(identity_, 'b', k));
     for (uint64_t k : e->check_keys) e->refs.push_back(part_name(identity_, 's', k));
     return e;
@@ -277,7 +278,7 @@ void ConversationStore::each_live_ids(bool cvec, const std::function<void(const 
 }
 
 ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n,
-                                                 const std::vector<ConversationImageKey>& images, bool cvec) {
+                                                 const std::vector<ConversationImageKey>& images, bool cvec, bool bga2) {
     Match best;
     if (!open_ || n < 2) return best;
     std::lock_guard<std::mutex> lk(mu_);
@@ -285,7 +286,7 @@ ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n
     uint64_t best_used = 0;
     for (size_t i = 0; i < entries_.size(); ++i) {
         const Entry& e = *entries_[i];
-        if (!e.mine || e.cvec != cvec || e.ids.empty()) continue;
+        if (!e.mine || e.cvec != cvec || e.bga2 != bga2 || e.ids.empty()) continue;
         // the common prefix, in bulk first
         const size_t lim = std::min(e.ids.size(), n - 1);
         size_t common = 0;
@@ -315,23 +316,23 @@ ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n
 }
 
 bool ConversationStore::holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                              bool cvec) const {
+                              bool cvec, bool bga2) const {
     if (!open_) return false;
-    const uint64_t key = key_of(ids, images, cvec);
+    const uint64_t key = key_of(ids, images, cvec, bga2);
     std::lock_guard<std::mutex> lk(mu_);
     for (const auto& e : entries_)
-        if (e->mine && e->key == key && e->ids == ids && e->imgs == images && e->cvec == cvec) return true;
+        if (e->mine && e->key == key && e->ids == ids && e->imgs == images && e->cvec == cvec && e->bga2 == bga2) return true;
     return false;
 }
 
-bool ConversationStore::holds_checkpoints(const std::vector<ConversationCheckpoint>& checks, bool cvec) const {
+bool ConversationStore::holds_checkpoints(const std::vector<ConversationCheckpoint>& checks, bool cvec, bool bga2) const {
     if (!open_) return false;
     std::lock_guard<std::mutex> lk(mu_);
     for (const auto& c : checks) {
         const int64_t len = (int64_t) c.ids.size();
         if (len <= 0) return false;
         const auto covers = [&](const auto& e) {
-            if (!e->mine || e->cvec != cvec || e->ids.size() < c.ids.size()) return false;
+            if (!e->mine || e->cvec != cvec || e->bga2 != bga2 || e->ids.size() < c.ids.size()) return false;
             if (e->ids.size() != c.ids.size() && std::find(e->checks.begin(), e->checks.end(), len) == e->checks.end())
                 return false;
             return std::equal(c.ids.begin(), c.ids.end(), e->ids.begin()) &&

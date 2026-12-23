@@ -15,6 +15,7 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
     sc.iscore = f(pools * kIdxRows);
     sc.iidx_meta = (int32_t*) alloc((size_t) kIdxRows * 3 * 4, ok);
     sc.pos_d = (int32_t*) alloc(16, ok);
+    sc.bga2_gate = (uint8_t*) alloc((size_t) std::max(m_.batch_rows(), kMaxWindow), ok);
     if (ok && cudaMallocHost((void**) &sc.pos_h, 16) == cudaSuccess) sc.pinned.push_back(sc.pos_h);
     else ok = false;
     size_t attw = 0;   // the chunked attention's workspace: the largest a layer needs; zero from the start

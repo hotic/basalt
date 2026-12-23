@@ -218,6 +218,7 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
     bnd[2] = 0;
     bnd[3] = t_last;
     for (int t = 0; t < n; ++t) pos3[t * 3] = pos3[t * 3 + 1] = pos3[t * 3 + 2] = (int32_t) (pos + t + st.rope_delta);
+    L.st.bga2_gate = st.bga2_gate;
     const cudaStream_t ms = st.stream, ls = L.st.stream;
     if (cudaStreamSynchronize(ms) != cudaSuccess) {
         err = m.o.arch + ": " + cudaGetErrorString(cudaGetLastError());

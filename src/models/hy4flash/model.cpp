@@ -12,6 +12,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/log.hpp"
+#include "basalt/kernels/gated_ablation.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -416,6 +417,13 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     const bool split_ok = split_open(req.gpus, err);
     req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
     if (!split_ok) return {model::Status::Error, "hy4flash: " + err};
+    if (!kernels::gated_ablation_load_env(g.n_layers, g.n_embd, err))
+        return {model::Status::Error, "hy4flash: " + err};
+    if (cards() > 1) {
+        const core::OnDevice on_peer(card_device(1));
+        if (!kernels::gated_ablation_replicate(err))
+            return {model::Status::Error, "hy4flash: " + err};
+    }
 
     uint64_t dense = 0;
     for (const auto& [name, t] : pack_.tensors) {

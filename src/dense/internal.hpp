@@ -95,6 +95,7 @@ struct WindowScratch {
     // SessionState::rec_row (committed at ModelSession::decode_kept, before any other window runs)
     float *rec_qkv = nullptr, *rec_h = nullptr, *rec_gate = nullptr, *rec_beta = nullptr;
     BatchTable* btab = nullptr;
+    uint8_t* bga2_gate = nullptr;
     kernels::AttnSegKv* attn_kv = nullptr;       // [Model::rows][n_attn]: per-segment KV cache addresses uploaded in stage_batch
     // the block drafter's: its rows' q, k, v, attention and convolution coefficients, the selector's projection
     float *bq = nullptr, *bk = nullptr, *bv = nullptr, *bqo = nullptr, *bao = nullptr, *dyn = nullptr, *bh = nullptr;
@@ -291,6 +292,8 @@ struct SessionState {
     float* lp = nullptr;                         // the drafter's picks [kWindow][kLogprobStride]
     int32_t* win_tok = nullptr;                  // the last window's tokens (device)
     int64_t tail_cell = -1;
+    int64_t cap_prompt_n = 0;                   // calibration activation capture: total prompt length (0 = inactive)
+    uint8_t bga2_gate = 1;                      // frozen per-request BGA2 gate for prefill & solo windows
     int32_t tail_pos3[3] = {};                   // 3D M-RoPE coordinates of tail_cell
     // the block drafter: its context K/V per layer (cyclic, dctx_cap cells), the last window's projected features,
     // its picks and their confidence, and the proposal each pick came from ([kWindow][top_k] candidates and their q)
@@ -344,6 +347,7 @@ struct BatchSeg {
     int T = 0;
     int64_t pos = 0;
     const kernels::DraftTree* tree = nullptr;
+    uint8_t bga2_gate = 1;
 };
 model::GraphLru<core::CapturedGraph>::Key batch_graph_key(const Model& m, const BatchSeg* segs, int S);
 void stage_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3);

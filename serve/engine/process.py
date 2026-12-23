@@ -74,6 +74,7 @@ import time
 from functools import cached_property
 from pathlib import Path
 
+from serve.api.bga2 import REQUEST_KEY as BGA2_KEY
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY, engine_key as grammar_key, gprompt_key
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, engine_key as bias_key
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, engine_key as logprobs_key
@@ -486,7 +487,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         # conversation stays in the slot where its K/V sits, so its next turn continues it instead of being admitted
         # wherever and copied in.  A session may hold several slots: parallel agents of one session (a subagent
         # sends its parent's header), a retry while the first request runs.
-        self.slot_owner: dict[int, str] = {}
+        self.slot_owner: dict[int, str | tuple[str, int]] = {}
         # the request thread that last took each slot: the slot table shows a running request on its own slot
         self.slot_thread: list[int | None] = [None] * self.batch
         self._yielded = None                            # (slot, tokens read) of a read that gave way
@@ -821,11 +822,17 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         rk = f" reply={int(reply)}" if _number(reply) and int(reply) > 0 else ""   # the ids past it are the reply so far
         sf_mode = sampling.get("script_filter")
         sfk = f" script_filter={sf_mode}" if sf_mode in ("off", "auto", "ban-cjk", "ban-latin") else ""
-        out = keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
+        out = keys + ProcessEngine.projection_key(sampling) + ProcessEngine.bga2_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
             + gram + gp + rk + sfk + logprobs_key(sampling.get(LOGPROBS_KEY))
         if "\r" in out or "\n" in out or "\0" in out:
             raise ValueError("engine sampling keys must not contain line breaks or NUL bytes")
         return out
+
+    @staticmethod
+    def bga2_key(sampling: dict) -> str:
+        """Per-request BGA2 gate override forwarded to the engine (0 or 1); absent when not set."""
+        v = sampling.get(BGA2_KEY)
+        return f" bga2={v}" if type(v) is int and v in (0, 1) else ""
 
     @staticmethod
     def projection_key(sampling: dict) -> str:

@@ -17,6 +17,7 @@ class LayerOps;
 class Prefill {
 public:
     virtual ~Prefill() = default;
+    virtual void set_bga2_gate(bool /*on*/) {}
     /// Optional: queued at the start of each layer with its streams [T][4][n_embd], on the chunk's stream.
     std::function<void(int layer, const float* x, int T, void* stream)> layer_tap;
     /// Optional: a chunk of T tokens at pos0 has run; false with `err` fails the read.

@@ -250,6 +250,15 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         int& n;
         ~LiveGuard() { live = nullptr; t0 = 0; n = 0; }
     } live_guard{prefill_live_, prefill_t0_, prefill_n_};
+    const bool capturing = basalt::prefill::act_capture_enabled();
+    if (capturing) {
+        if (r.pos == 0) basalt::prefill::act_capture_begin_prompt(r.total_tokens > 0 ? r.total_tokens : r.n_tokens, 0, g_.n_layers, g_.n_embd);
+        cap_prompt_n_ = r.pos + std::max(r.total_tokens, r.n_tokens);
+    }
+    struct CapReset {
+        int64_t& cap;
+        ~CapReset() { cap = 0; }
+    } cap_reset{cap_prompt_n_};
     prefill_live_ = r.live ? &r.live : nullptr;
     for (int t0 = 0; t0 < r.n_tokens; t0 += chunk) {
         if (r.stop && r.stop()) break;

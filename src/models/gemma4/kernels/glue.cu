@@ -79,6 +79,45 @@ __global__ void __launch_bounds__(kThreads) add_norm_kernel(float* __restrict__ 
 
 // grid (slice, row): each block the row's 1 / rms (the whole row: x is only read), then its slice of xr and of the q8_1
 // blocks, a warp a block.
+__global__ void __launch_bounds__(kThreads) post_norm_inplace_kernel(float* __restrict__ y, const float* __restrict__ w,
+                                                                     float eps, int width) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int r = blockIdx.x;
+    float* yr = y + (size_t) r * width;
+    const float inv = inv_rms(yr, width, eps);
+    for (int i = threadIdx.x; i < width; i += kThreads) yr[i] = yr[i] * inv * w[i];
+}
+
+__global__ void __launch_bounds__(kEndThreads) add_residual_norm_kernel(float* __restrict__ x, const float* __restrict__ bo,
+                                                                        const float* __restrict__ scalar,
+                                                                        const float* __restrict__ next_w, float eps,
+                                                                        void* act, float* xn, int width) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    extern __shared__ float sm[];
+    const int r = blockIdx.x;
+    float* xr = x + (size_t) r * width;
+    const float* br = bo + (size_t) r * width;
+    const float sc = scalar ? scalar[0] : 1.0f;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < width; i += kEndThreads) {
+        const float v = scalar ? (xr[i] + br[i]) * sc : (xr[i] + br[i]);
+        xr[i] = v;
+        if (next_w) {
+            sm[i] = v;
+            ss += v * v;
+        }
+    }
+    if (!next_w) return;
+    const float in = 1.0f / sqrtf(block_sum<kEndThreads>(ss) / (float) width + eps);
+    for (int i = threadIdx.x; i < width; i += kEndThreads) {
+        const float v = sm[i] * in * next_w[i];
+        if (act) static_cast<uint16_t*>(act)[(size_t) r * width + i] = bk::bf16_from_f32(v);
+        if (xn) xn[(size_t) r * width + i] = v;
+    }
+}
+
 __global__ void __launch_bounds__(kThreads) moe_inputs_kernel(const float* __restrict__ x, const float* __restrict__ w, float eps,
                                                               int width, float* __restrict__ xr, bk::Q81Fm* __restrict__ xq) {
     bk::pdl_wait();
@@ -139,6 +178,11 @@ __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int widt
     }
     __syncthreads();
     const float ip = inv_rms<kEndThreads>(a, width, f.eps);
+    if (f.bo_out) {
+        float* bo = f.bo_out + (size_t) r * width;
+        for (int i = threadIdx.x; i < width; i += kEndThreads) bo[i] = a[i] * ip * f.n_post[i];
+        return;
+    }
     const float sc = f.scalar[0];
     float* x = f.x + (size_t) r * width;
     float ss = 0.f;
@@ -259,6 +303,22 @@ void gelu_mul(const float* g, const float* u, int rows, int n, int64_t ld_gu, in
     bk::launch_pdl(gelu_mul_kernel, dim3((unsigned) ((ld + kThreads - 1) / kThreads), (unsigned) rows), dim3(kThreads), 0,
                    (cudaStream_t) stream, g, u, n, ld_gu, ld, out);
     check("gelu_mul");
+}
+
+void post_norm_inplace(float* y, const float* w, float eps, int rows, int width, void* stream) {
+    if (rows <= 0) return;
+    bk::launch_pdl(post_norm_inplace_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, y, w, eps, width);
+    check("post_norm_inplace");
+}
+
+void add_residual_norm(float* x, const float* bo, const float* scalar, const float* next_w, float eps, void* act,
+                       float* xn, int rows, int width, void* stream) {
+    if (rows <= 0) return;
+    const size_t smem = next_w ? (size_t) width * sizeof(float) : 0;
+    if (smem > 0) cudaFuncSetAttribute(add_residual_norm_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    bk::launch_pdl(add_residual_norm_kernel, dim3((unsigned) rows), dim3(kEndThreads), smem, (cudaStream_t) stream,
+                   x, bo, scalar, next_w, eps, act, xn, width);
+    check("add_residual_norm");
 }
 
 void ffn_end(const FfnEnd& f, int rows, int width, void* stream) {

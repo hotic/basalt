@@ -122,6 +122,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     if (T > 1 && !w.from_sfx && !w.from_grammar) w.d.tree_accepted = &w.tree_acc;
     w.d.sampling = &sp;
     w.d.drawn_drafts = !w.from_sfx && !grammar_added && T > 1;
+    w.d.bga2_gate = sl.bga2 ? 1u : 0u;
     if (sl.pen_n > 0) {
         w.history.resize((size_t) T * sl.pen_n);
         basalt::kernels::penalty_rows(sl.ids.data(), (int64_t) sl.ids.size(), w.win.data(), T, sl.pen_n, w.history.data());
@@ -298,7 +299,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         ++sl.produced;
         ++sl.p;
         sl.x = y;
-        if (sl.sfx) sl.sfx->append(y);
+        if (sl.sfx) sl.sfx->append_output(y);
         line += " " + std::to_string(y);
         const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
         fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > ctx ? "length" : nullptr;

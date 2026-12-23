@@ -282,6 +282,7 @@ bool chain_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
 
 bool split_chunk(Model& m, SessionState& st, const int32_t* tokens, const float* rows, int T, int64_t pos, const int32_t* pos3,
                  std::string& err) {
+    for (SessionState* p = st.peer.get(); p != nullptr; p = p->peer.get()) p->bga2_gate = st.bga2_gate;
     if (m.split_model != nullptr && m.split_model->split) {
         Stage& L = *m.split;
         if (!m.ensure_chunk(err)) return false;
@@ -331,6 +332,7 @@ bool split_chunk(Model& m, SessionState& st, const int32_t* tokens, const float*
 
 bool split_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
                 const std::function<bool()>& stop, std::string& err) {
+    for (SessionState* p = st.peer.get(); p != nullptr; p = p->peer.get()) p->bga2_gate = st.bga2_gate;
     if (m.split_model != nullptr && m.split_model->split) return chain_read(m, st, tokens, n, pos, progress, stop, err);
     Stage& L = *m.split;
     const Geometry& g = m.g;

@@ -69,6 +69,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     if (split_)
         cs_[1].lossy = cs_[1].tier && cs_[1].tier->route_lossy() ? cs_[1].tier.get() : nullptr;
     graphs_ = use_graphs_;
+    upload_bga2_gate_batch(v);
     const bool ok = run_rows(v.w.tokens.data(), v.w.rows, v.reqs[0].pos, v.w.rows, err);
     graphs_ = false;
     // run_rows leaves the leader on the head card, where the head, logits and drafter live: every drafter's
@@ -97,6 +98,7 @@ bool Session::batch_forward_stage0(const model::BatchView& v, std::string& err) 
     }
     lossy_ = tier_ && tier_->route_lossy() ? tier_.get() : nullptr;
     graphs_ = use_graphs_;
+    upload_bga2_gate_batch(v);
     const bool ok = run_body_stage0(v.w.tokens.data(), v.w.rows, v.reqs[0].pos, err);
     lossy_ = nullptr;
     graphs_ = false;

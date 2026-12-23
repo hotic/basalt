@@ -155,6 +155,12 @@ void swa_meta(const int32_t* pos0, int R, int window, int arows, int32_t* meta, 
 void add_norm_hc_post(const float* a, const float* b, const float* w, float eps, const float* x, const float* coef, int coef_stride,
                       int n_tokens, int E, float* out, void* stream);
 
+/// Same fused sublayer end as add_norm_hc_post with in-register runtime-gated BGA1/BGA2 directional ablation applied
+/// to the normed sublayer output before hc_post. Bit-for-bit identical when disabled, token_gate[t]==0, or unfired.
+void add_norm_ablate_hc_post(const float* a, const float* b, const float* w, float eps, const float* x, const float* coef,
+                             int coef_stride, const void* params, const float* dir, const float* det, const int* state,
+                             const uint8_t* token_gate, int site, int n_tokens, int E, float* out, void* stream);
+
 // ---- MoE ----------------------------------------------------------------------------------------------------------
 
 /// Words one put_words launch carries: a session's decode window's expert plan and its row pointers (the kernel's parameters

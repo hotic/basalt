@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/gated_ablation.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/log.hpp"
@@ -72,6 +73,8 @@ bool Verifier::WindowRecorder::inputs() {
         sg.add(v_.pos_, v_.m_pos_, (int64_t) T * NH);
         sg.add(v_.pos_ + MT * NH, v_.m_pos_ + MT * NH, (int64_t) T * NKV);
         sg.add(v_.pos_ + MT * (NH + NKV), v_.m_pos_ + MT * (NH + NKV), (int64_t) T * IQ);
+        if (gated_ablation().loaded() && v_.bga2_gate_ != nullptr && v_.m_bga2_gate_ != nullptr)
+            sg.add(reinterpret_cast<int32_t*>(v_.bga2_gate_), reinterpret_cast<const int32_t*>(v_.m_bga2_gate_), (int64_t) ((T + 3) / 4));
         copy_i32_segs_from_mapped(sg, cs);
     }
     // the head's first exact row, read once here: every block of the head's kernels reads it, and a read of the mapped

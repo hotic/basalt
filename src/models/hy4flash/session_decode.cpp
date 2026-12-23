@@ -40,6 +40,7 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
 }
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
+    bga2_gate_ = r.bga2_gate;
     const core::OnDevice on(m_.device());
     if (r.n_tokens < 1) return {model::Status::Error, "hy4flash: an empty window"};
     std::string err;
@@ -64,6 +65,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
         graphs_ = use_graphs_ && m_.diag_dump().empty() && !rope_on_ && n <= kMaxWindow && n <= arows_;
+        upload_bga2_gate_solo(n);
         const bool ran = run_rows(r.tokens + t0, n, r.pos + t0, head, err);
         graphs_ = false;
         if (!ran) return {model::Status::Error, "hy4flash: " + err};   // run_rows leaves the session on the head card

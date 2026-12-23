@@ -13,6 +13,7 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 from serve.api.logs import stream_logs
+from serve.api.bga2 import REQUEST_KEY as BGA2_KEY, apply_request_bga2
 from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
 from serve.api.documents import sources as document_sources
@@ -794,6 +795,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if self.svc is None:
                     self._unknown_model(path, requested)
                     return
+                if path in ("/v1/responses", "/v1/chat/completions", "/v1/completions", "/v1/messages"):
+                    apply_request_bga2(req, self.headers)
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     self.svc.monitor.begin(path, req)
                 self.svc.request_ctx.path = path

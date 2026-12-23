@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdlib>
 #include <cstring>
 
 namespace basalt::spec {
@@ -15,7 +16,219 @@ uint64_t mix(uint64_t x) {
     x *= 0xc4ceb9fe1a85ec53ull;
     return x ^ (x >> 33);
 }
+
+template <int N>
+uint64_t hash_gram(const std::array<int32_t, N>& k) {
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ (uint64_t) N;
+    for (int i = 0; i < N; ++i) {
+        h = mix(h ^ (uint32_t) k[(size_t) i]) + (uint64_t) i * 0x517cc1b727220a95ull;
+    }
+    return mix(h);
+}
+
+bool shared_history_env_enabled() {
+    const char* v = std::getenv("BASALT_SHARED_HISTORY");
+    return !(v != nullptr && v[0] == '0');
+}
+
 }  // namespace
+
+
+template <int N>
+void SharedHistory::GramMap<N>::init(size_t table_cap) {
+    buckets.assign(table_cap, Bucket{});
+    mask = table_cap - 1;
+    count = 0;
+}
+
+template <int N>
+void SharedHistory::GramMap<N>::clear() {
+    for (Bucket& b : buckets) b.pos = kEnd;
+    count = 0;
+}
+
+template <int N>
+uint64_t SharedHistory::GramMap<N>::find(const std::array<int32_t, N>& k) const {
+    if (buckets.empty()) return kEnd;
+    for (size_t i = hash_gram<N>(k) & mask, probes = 0; probes <= mask; i = (i + 1) & mask, ++probes) {
+        const Bucket& b = buckets[i];
+        if (b.pos == kEnd) return kEnd;
+        if (b.key == k) return b.pos;
+    }
+    return kEnd;
+}
+
+template <int N>
+void SharedHistory::GramMap<N>::upsert_max(const std::array<int32_t, N>& k, uint64_t pos) {
+    for (size_t i = hash_gram<N>(k) & mask, probes = 0; probes <= mask; i = (i + 1) & mask, ++probes) {
+        Bucket& b = buckets[i];
+        if (b.pos == kEnd) {
+            b.pos = pos;
+            b.key = k;
+            ++count;
+            return;
+        }
+        if (b.key == k) {
+            if (pos > b.pos) b.pos = pos;
+            return;
+        }
+    }
+}
+
+template <int N>
+void SharedHistory::GramMap<N>::erase_if_eq(const std::array<int32_t, N>& k, uint64_t pos) {
+    for (size_t i = hash_gram<N>(k) & mask, probes = 0; probes <= mask; i = (i + 1) & mask, ++probes) {
+        Bucket& b = buckets[i];
+        if (b.pos == kEnd) return;
+        if (b.key == k) {
+            if (b.pos != pos) return;
+            // Knuth backward-shift deletion keeps probe chains compact without tombstones.
+            size_t hole = i;
+            size_t j = (i + 1) & mask;
+            while (buckets[j].pos != kEnd) {
+                const size_t home = hash_gram<N>(buckets[j].key) & mask;
+                if (((hole - home) & mask) < ((j - home) & mask)) {
+                    buckets[hole] = buckets[j];
+                    hole = j;
+                }
+                j = (j + 1) & mask;
+            }
+            buckets[hole].pos = kEnd;
+            --count;
+            return;
+        }
+    }
+}
+
+SharedHistory::SharedHistory(size_t capacity) : enabled_(shared_history_env_enabled()) {
+    size_t cap = 16;
+    while (cap < capacity) cap <<= 1;
+    ring_.assign(cap, RingEntry{});
+    eight_.init(cap * 2);
+    four_.init(cap * 2);
+}
+
+void SharedHistory::clear() {
+    for (RingEntry& e : ring_) e = RingEntry{};
+    eight_.clear();
+    four_.clear();
+    end_ = 0;
+}
+
+void SharedHistory::expire() {
+    const uint64_t expired = start();
+    uint64_t p = expired;
+    int32_t key[8] = {};
+    int count = 0;
+    while (count < 8 && live(p)) {
+        const RingEntry& e = ring_[slot(p)];
+        key[count++] = e.id;
+        p = e.next;
+    }
+    if (count >= 4) {
+        std::array<int32_t, 4> k4{key[0], key[1], key[2], key[3]};
+        four_.erase_if_eq(k4, expired);
+    }
+    if (count == 8) {
+        std::array<int32_t, 8> k8{key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7]};
+        eight_.erase_if_eq(k8, expired);
+    }
+}
+
+void SharedHistory::append(Cursor& seq, int32_t token) {
+    if (end_ >= ring_.size()) expire();
+    const uint64_t pos = end_;
+    const uint64_t new_start = (pos + 1 > ring_.size()) ? (pos + 1 - ring_.size()) : 0;
+    uint64_t prev_pos = kEnd;
+    if (seq.len > 0) {
+        const uint64_t prev = seq.pos[seq.len - 1];
+        if (prev >= new_start && prev < pos) {
+            prev_pos = prev;
+            ring_[slot(prev)].next = pos;
+        }
+    }
+    ring_[slot(pos)] = RingEntry{kEnd, prev_pos, token};
+    // Index only contexts with an observed continuation; delayed sequences do not overwrite newer occurrences.
+    if (seq.len >= 4) {
+        const uint64_t p4 = seq.pos[seq.len - 4];
+        if (p4 >= new_start) {
+            std::array<int32_t, 4> k4{seq.tok[seq.len - 4], seq.tok[seq.len - 3], seq.tok[seq.len - 2], seq.tok[seq.len - 1]};
+            four_.upsert_max(k4, p4);
+        }
+    }
+    if (seq.len == 8) {
+        const uint64_t p8 = seq.pos[0];
+        if (p8 >= new_start) {
+            std::array<int32_t, 8> k8{seq.tok[0], seq.tok[1], seq.tok[2], seq.tok[3],
+                                      seq.tok[4], seq.tok[5], seq.tok[6], seq.tok[7]};
+            eight_.upsert_max(k8, p8);
+        }
+    }
+    seq.push(pos, token);
+    ++end_;
+}
+
+int SharedHistory::continuation(uint64_t pos, int order, int max_k, int32_t* out) const {
+    for (int i = 0; i < order; ++i) {
+        if (!live(pos)) return 0;
+        pos = ring_[slot(pos)].next;
+    }
+    int k = 0;
+    while (k < max_k && live(pos)) {
+        const RingEntry& e = ring_[slot(pos)];
+        out[k++] = e.id;
+        pos = e.next;
+    }
+    return k;
+}
+
+int SharedHistory::lookup(const int32_t* context, size_t n, int max_k, int32_t* out, int* match_out,
+                          int max_match) const {
+    if (match_out) *match_out = 0;
+    if (!enabled_ || max_k <= 0 || end_ == 0) return 0;
+    const int cap_m = std::max(8, max_match);
+    if (n >= 8) {
+        std::array<int32_t, 8> k8{context[n - 8], context[n - 7], context[n - 6], context[n - 5],
+                                  context[n - 4], context[n - 3], context[n - 2], context[n - 1]};
+        const uint64_t pos = eight_.find(k8);
+        if (pos != kEnd) {
+            const int k = continuation(pos, 8, max_k, out);
+            if (k > 0) {
+                int m = 8;
+                uint64_t back = ring_[slot(pos)].prev;
+                while (m < cap_m && (size_t) m < n && live(back)) {
+                    const RingEntry& e = ring_[slot(back)];
+                    if (e.id != context[n - 1 - (size_t) m]) break;
+                    ++m;
+                    back = e.prev;
+                }
+                if (match_out) *match_out = m;
+                return k;
+            }
+        }
+    }
+    if (n >= 4) {
+        std::array<int32_t, 4> k4{context[n - 4], context[n - 3], context[n - 2], context[n - 1]};
+        const uint64_t pos = four_.find(k4);
+        if (pos != kEnd) {
+            const int k = continuation(pos, 4, max_k, out);
+            if (k > 0) {
+                int m = 4;
+                uint64_t back = ring_[slot(pos)].prev;
+                while (m < cap_m && (size_t) m < n && live(back)) {
+                    const RingEntry& e = ring_[slot(back)];
+                    if (e.id != context[n - 1 - (size_t) m]) break;
+                    ++m;
+                    back = e.prev;
+                }
+                if (match_out) *match_out = m;
+                return k;
+            }
+        }
+    }
+    return 0;
+}
+
 
 SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens, int fill_cap)
     : min_match_(std::max(3, min_match)), max_match_(std::max(min_match_, max_match)), fill_cap_(std::max(1, fill_cap)) {
@@ -33,6 +246,7 @@ void SuffixDrafter::reset() {
     used_[0] = used_[1] = 0;
     last_match_ = 0;
     cursor_next_ = 0;
+    seq_cursor_.reset();
 }
 
 void SuffixDrafter::grow() {
@@ -66,6 +280,7 @@ void SuffixDrafter::sync_prefix(const int32_t* tokens, size_t n, bool extend) {
 }
 
 void SuffixDrafter::sync(const int32_t* tokens, size_t n) {
+    seq_cursor_.reset();
     sync_prefix(tokens, n, is_prefix_of(tokens, n));
 }
 
@@ -77,16 +292,21 @@ bool SuffixDrafter::sync_and_append(const int32_t* tokens, size_t n, int32_t pic
         fill_cap_ == prepared->fill_cap_ &&
         !prepared->hist_.empty() && prepared->hist_.size() - 1 == n && prepared->hist_.back() == pick &&
         (n == 0 || std::memcmp(prepared->hist_.data(), tokens, n * sizeof(int32_t)) == 0)) {
+        SharedHistory* keep_shared = shared_;
         *this = *prepared;
+        shared_ = keep_shared;
         last_match_ = 0;
         // The copy brings prepared's cursor along, and this drafter's own names the history it is leaving: admission
         // hands out a fresh index with no cursor, and the caller's next propose() searches one out - an append only
         // advances a cursor a search established, it never establishes one.
         cursor_next_ = 0;
+        seq_cursor_.reset();
+        if (shared_ != nullptr) shared_->append(seq_cursor_, pick);
         return true;
     }
     sync_prefix(tokens, n, extend);
-    append(pick);
+    seq_cursor_.reset();
+    append_output(pick);
     return false;
 }
 
@@ -134,6 +354,11 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
     }
 }
 
+void SuffixDrafter::append_output(int32_t token) {
+    append(&token, 1);
+    if (shared_ != nullptr) shared_->append(seq_cursor_, token);
+}
+
 void SuffixDrafter::push(Slot* s, size_t end) {
     if (s == nullptr) return;
     for (int w = WAYS - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
@@ -179,17 +404,29 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
             if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
         }
     }
-    if (best_len < min_match_) {
-        cursor_next_ = 0;
-        return 0;
-    }
-    last_match_ = best_len;
-    // The next round reads on from where this proposal starts: append() hands back hist_[best_end + 1] first, so
-    // the cursor advances one token per accepted one while the history reproduces the source.
-    cursor_next_ = best_end + 1;
     int k = 0;
-    // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.
-    for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
+    if (best_len >= min_match_) {
+        last_match_ = best_len;
+        // The next round reads on from where this proposal starts: append() hands back hist_[best_end + 1] first, so
+        // the cursor advances one token per accepted one while the history reproduces the source.
+        cursor_next_ = best_end + 1;
+        // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.
+        for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
+    } else {
+        cursor_next_ = 0;
+    }
+    if (shared_ != nullptr) {
+        int32_t sh_out[64];
+        const int cap_k = std::min(max_k, 64);
+        int sh_match = 0;
+        const int sh_k = shared_->lookup(hist_.data(), hist_.size(), cap_k, sh_out, &sh_match, max_match_);
+        if (sh_k > 0 && sh_match >= min_match_ && (k == 0 || sh_match > last_match_)) {
+            last_match_ = sh_match;
+            cursor_next_ = 0;
+            for (int i = 0; i < sh_k; ++i) out[i] = sh_out[i];
+            return sh_k;
+        }
+    }
     return k;
 }
 
@@ -264,10 +501,27 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
             if (len > best_len) { best_len = len; best_end = p; }
         }
     }
-    if (best_len < min_match_) return 0;
-    if (match_out) *match_out = best_len;
     int k = 0;
-    for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = at(q);
+    int local_match = 0;
+    if (best_len >= min_match_) {
+        local_match = best_len;
+        for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = at(q);
+    }
+    if (shared_ != nullptr && tot >= 4) {
+        int32_t tail[64];
+        const size_t tn = std::min<size_t>(tot, (size_t) std::min(max_match_, 64));
+        for (size_t i = 0; i < tn; ++i) tail[i] = at(tot - tn + i);
+        int32_t sh_out[64];
+        const int cap_k = std::min(max_k, 64);
+        int sh_match = 0;
+        const int sh_k = shared_->lookup(tail, tn, cap_k, sh_out, &sh_match, max_match_);
+        if (sh_k > 0 && sh_match >= min_match_ && (k == 0 || sh_match > local_match)) {
+            if (match_out) *match_out = sh_match;
+            for (int i = 0; i < sh_k; ++i) out[i] = sh_out[i];
+            return sh_k;
+        }
+    }
+    if (match_out) *match_out = local_match;
     return k;
 }
 

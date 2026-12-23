@@ -128,8 +128,25 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg,
     const int nb = n / QK_NVFP4;
     TokBlk* tb = tok_buf();
     prep_tokens<NT>(y, nb, tb);
+    int r = r0;
+    if constexpr (NT <= 4) {
+        float res4[4][kMaxT];
+        for (; r + 2 <= r1; r += 2) {
+            const block_nvfp4* w[4] = {
+                (const block_nvfp4*) (blob + (size_t) r * gu_row),
+                (const block_nvfp4*) (blob + up_off + (size_t) r * gu_row),
+                (const block_nvfp4*) (blob + (size_t) (r + 1) * gu_row),
+                (const block_nvfp4*) (blob + up_off + (size_t) (r + 1) * gu_row),
+            };
+            rows_dot<4, NT>(w, nb, tb, res4);
+            for (int t = 0; t < NT; ++t) {
+                ff[t][r] = swiglu(glu, res4[0][t] * sg, res4[1][t] * su);
+                ff[t][r + 1] = swiglu(glu, res4[2][t] * sg, res4[3][t] * su);
+            }
+        }
+    }
     float res[2][kMaxT];
-    for (int r = r0; r < r1; ++r) {
+    for (; r < r1; ++r) {
         const block_nvfp4* w[2] = {(const block_nvfp4*) (blob + (size_t) r * gu_row),
                                    (const block_nvfp4*) (blob + up_off + (size_t) r * gu_row)};
         rows_dot<2, NT>(w, nb, tb, res);
@@ -147,8 +164,26 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, float sd, const void*
     const int nb = n / QK_NVFP4;
     TokBlk* tb = tok_buf();
     prep_tokens<NT>(y, nb, tb);
-    float res[2][kMaxT];
     int r = r0;
+    if constexpr (NT <= 4) {
+        float res4[4][kMaxT];
+        for (; r + 4 <= r1; r += 4) {
+            const block_nvfp4* w[4] = {
+                (const block_nvfp4*) (w0 + (size_t) r * row_bytes),
+                (const block_nvfp4*) (w0 + (size_t) (r + 1) * row_bytes),
+                (const block_nvfp4*) (w0 + (size_t) (r + 2) * row_bytes),
+                (const block_nvfp4*) (w0 + (size_t) (r + 3) * row_bytes),
+            };
+            rows_dot<4, NT>(w, nb, tb, res4);
+            for (int t = 0; t < NT; ++t) {
+                out[t][r] = res4[0][t] * sd;
+                out[t][r + 1] = res4[1][t] * sd;
+                out[t][r + 2] = res4[2][t] * sd;
+                out[t][r + 3] = res4[3][t] * sd;
+            }
+        }
+    }
+    float res[2][kMaxT];
     for (; r + 2 <= r1; r += 2) {
         const block_nvfp4* w[2] = {(const block_nvfp4*) (w0 + (size_t) r * row_bytes),
                                    (const block_nvfp4*) (w0 + (size_t) (r + 1) * row_bytes)};

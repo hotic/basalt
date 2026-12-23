@@ -148,11 +148,28 @@ public:
     void warm_expert(const NativeFmt& f, const uint8_t* blob);
     void warm_start();
     void warm_stop() { idle_stop(); }
-    /// Rows [lo, hi) of `rows` that group g of `groups` takes.
+    /// Rows [lo, hi) of `rows` that group g of `groups` takes (16-row / 64B aligned when rows >= 32*groups to avoid false sharing).
     static void group_rows(int g, int groups, int rows, int& lo, int& hi) {
-        lo = (int) ((int64_t) rows * g / groups);
-        hi = (int) ((int64_t) rows * (g + 1) / groups);
+        const auto cut = [&](int k) -> int {
+            if (k <= 0) return 0;
+            if (k >= groups) return rows;
+            const int raw = (int) ((int64_t) rows * k / groups);
+            if (rows >= 32 * groups) {
+                const int al = (raw + 8) & ~15;
+                if (al > 0 && al < rows) return al;
+            }
+            return raw;
+        };
+        lo = cut(g);
+        hi = cut(g + 1);
     }
+    /// True when 2 symmetric L3 cache domains (e.g. dual-CCD X3D) are active with 1-to-1 physical core pinning.
+    bool dual_ccd() const { return n_groups_ == 2; }
+    int worker_ccd(int id) const { return ccd_of_worker(id); }
+    int ccd_of_worker(int id) const { return (id >= 0 && (size_t) id < worker_group_.size()) ? worker_group_[(size_t) id] : 0; }
+    int ccd_worker_rank(int id, int active, int& ccd_workers) const;
+    int ccd_worker_count(int ccd, int active) const;
+    static int ccd_split_row(int rows) { return rows >= 32 ? (((rows / 2) + 15) & ~15) : rows; }
     static constexpr int kMaxSplitMulti = 96;
     /// Row-range tasks per thread in each phase of the multi-token paths.  The cores differ in speed, so a thread
     /// that finishes early claims another: the more and smaller the tasks, the shorter the wait for the slowest one
@@ -169,6 +186,8 @@ public:
     /// overlaps a batch; it must not write anything a batch reads.
     using IdleFn = void (*)(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
     void idle_start(IdleFn fn, void* ctx, int jobs = 0);
+    /// Non-blocking hint that real work has arrived so idle workers exit before idle_stop() waits.
+    void idle_signal_stop();
     void idle_stop();
     /// Wait for all the submitted idle jobs for ctx. False if they were preempted or never published.
     /// Use only for bounded jobs that finish without a stop signal. A false result still drains claimed jobs.
@@ -341,7 +360,7 @@ private:
     GroupHead ghead_[kMaxGroups];
     int group_gu_parts_ = 1, group_d_parts_ = 1, group_tail_ = 1;
     /// part_row over `rows` rows with `tail` quarter-size parts at the end.
-    static int part_row_tail(int part, int parts, int rows, int tail);
+    static int part_row_tail(int part, int parts, int rows, int tail, bool align16 = true);
     // warming: per group its byte spans in the order they are read and the next one to claim
     struct WarmSpan {
         const uint8_t* p;
@@ -371,8 +390,13 @@ private:
     std::vector<SplitBufMulti> split_multi_;
     struct Exl3PoolBuf;
     std::vector<std::unique_ptr<Exl3PoolBuf>> exl3_buf_;   ///< lazy once-per-expert prepped Exl3Act cache (empty for non-EXL3/STQ)
+    void init_dual_ccd_x3d();
+    void pin_host_once();
     PoolAffinity affinity_ = PoolAffinity::All;
     CpuTopology topo_;
+    int host_core_ = -1;
+    std::atomic<bool> host_pinned_{false};
+    bool physical_pinned_ = false;
 };
 
 }  // namespace basalt::kernels::cpu

@@ -4,6 +4,7 @@
 namespace basalt::models::deepseek41 {
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
+    if (prefill_) prefill_->set_bga2_gate(bga2_gate_ != 0);
     if (!prefillp::may_resume(r.pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
     sync_rewind(r.pos);
     settle_tier();

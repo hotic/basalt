@@ -907,6 +907,8 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;
+    e_.sp.set_bga2_gate(bga2_gate_ != 0);
+    for (auto& ps : e_.pstages) ps->sp.set_bga2_gate(bga2_gate_ != 0);
     const int64_t stopped = e_.slot_read(b_, r, err, this);
     if (stopped == 0) {
         // windows run before the next chunk on the whole expert cache: the loan goes back

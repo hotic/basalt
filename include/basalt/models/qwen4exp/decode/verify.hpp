@@ -375,6 +375,9 @@ public:
         if (next_) next_->set_solo_rope_offset(offset);
         if (tp_peer_) tp_peer_->set_solo_rope_offset(offset);
     }
+    /// Stage per-row BGA2 soft-gate mask (0 = 0-ULP bypass, 1 = active) across this stage and downstream stages.
+    void set_bga2_gates(const uint8_t* gates, int n);
+    void set_bga2_gate_all(uint8_t gate, int n);
     void set_slot_sampling(int slot, const basalt::kernels::SamplerParams& sp) {
         if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
         // a phased request runs one slot (the loop adapter does too): the last request's split is the active one
@@ -716,6 +719,7 @@ private:
     bool place_graph(cudaGraphExec_t& ex, bool& stale, cudaGraph_t graph, unsigned long long flags);
 
     // mapped staging (host pointer, device alias)
+    uint8_t* h_bga2_gate_ = nullptr; uint8_t* m_bga2_gate_ = nullptr; // T (per-row BGA2 gate)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T
     int32_t* h_step_ = nullptr;  int32_t* m_step_ = nullptr;    // T * kStepCount
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
@@ -798,6 +802,7 @@ private:
     // device
     void* arena_ = nullptr;
     uint64_t arena_held_ = 0;
+    uint8_t* bga2_gate_ = nullptr;
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;

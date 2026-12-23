@@ -32,6 +32,8 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/mhc.hpp"
+#include "basalt/kernels/gated_ablation.hpp"
+#include "basalt/prefill/act_capture.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/router.hpp"
@@ -109,6 +111,11 @@ public:
     bool copy_drafts() const override { return max_window() > 1; }
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
+    bool set_bga2_gate(bool on) override {
+        bga2_gate_ = on ? 1 : 0;
+        return true;
+    }
+
     model::Result decode_window(const model::DecodeRequest& r) override;
 
     // ---- batch windows (docs/architecture/batching.md): several sessions' windows in one pass through the weights, on this
@@ -270,6 +277,67 @@ private:
     const Seg& seg_of(int t) const;
     int64_t row_pos(int64_t pos0, int t) const;
     const std::vector<int32_t>& row_hist(int t) const { return bsegs_.empty() ? hist_ : seg_of(t).s->hist_; }
+    void upload_bga2_gate_solo(int n) {
+        if (!basalt::kernels::gated_ablation().loaded()) return;
+        std::vector<uint8_t> g((size_t) n, bga2_gate_);
+        if (split_) {
+            for (int c = 0; c < 2; ++c) {
+                const core::OnDevice dev(m_.card_device(c));
+                if (cs_[(size_t) c].sc && cs_[(size_t) c].sc->bga2_gate)
+                    cudaMemcpyAsync(cs_[(size_t) c].sc->bga2_gate, g.data(), (size_t) n, cudaMemcpyHostToDevice, cs_[(size_t) c].stream);
+            }
+        } else if (sc_ && sc_->bga2_gate) {
+            cudaMemcpyAsync(sc_->bga2_gate, g.data(), (size_t) n, cudaMemcpyHostToDevice, stream_);
+        }
+    }
+    void upload_bga2_gate_batch(const model::BatchView& v) {
+        if (!basalt::kernels::gated_ablation().loaded()) return;
+        std::vector<uint8_t> g((size_t) v.w.rows, 1);
+        for (int i = 0; i < v.n; ++i) {
+            const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+            std::memset(g.data() + sg.row0, v.reqs[i].bga2_gate, (size_t) sg.rows);
+        }
+        if (split_) {
+            for (int c = 0; c < 2; ++c) {
+                const core::OnDevice dev(m_.card_device(c));
+                if (cs_[(size_t) c].sc && cs_[(size_t) c].sc->bga2_gate)
+                    cudaMemcpyAsync(cs_[(size_t) c].sc->bga2_gate, g.data(), g.size(), cudaMemcpyHostToDevice, cs_[(size_t) c].stream);
+            }
+        } else if (sc_ && sc_->bga2_gate) {
+            cudaMemcpyAsync(sc_->bga2_gate, g.data(), g.size(), cudaMemcpyHostToDevice, stream_);
+        }
+    }
+    void norm_ablate_hc_post(int l, int half, const float* a, const float* b, float* sum_buf, float* norm_buf,
+                             const float* w, const float* x, float* out, int R, const float* coef_ptr = nullptr,
+                             const uint8_t* gate_override = nullptr) {
+        const int E = g_.n_embd;
+        const float* cf = coef_ptr ? coef_ptr : coef_;
+        const bool is_prefill = big_.rows > 0;
+        const auto& ga = basalt::kernels::gated_ablation();
+        const bool want_bga = ga.covers(l, half) && (!is_prefill || bga2_gate_ != 0);
+        const uint8_t* tg = gate_override ? gate_override : (is_prefill ? nullptr : (sc_ ? sc_->bga2_gate : nullptr));
+        const bool fused_ok = (E == 3072) && (!want_bga || (ga.axis_modes == 0 && !ga.has_agg_gates &&
+                               ga.stage_masks == basalt::kernels::kBgaStageMasksAll && ga.n_axes <= 4));
+        if (fused_ok) {
+            if (want_bga) {
+                const auto dt = basalt::kernels::gated_ablation_device_tables();
+                add_norm_ablate_hc_post(a, b, w, g_.rms_eps, x, cf, bk::kHcCoef, dt.params, dt.dir, dt.det, dt.state,
+                                        tg, 2 * l + half, R, E, out, stream_);
+            } else {
+                add_norm_hc_post(a, b, w, g_.rms_eps, x, cf, bk::kHcCoef, R, E, out, stream_);
+            }
+            return;
+        }
+        if (b != nullptr) {
+            add_vectors(a, b, sum_buf, R * E, stream_);
+            bk::rms_norm_rows(sum_buf, w, norm_buf, R, E, g_.rms_eps, stream_);
+        } else {
+            bk::rms_norm_rows(a, w, norm_buf, R, E, g_.rms_eps, stream_);
+        }
+        if (want_bga) basalt::kernels::gated_ablation_bo(norm_buf, l, half, R, E, stream_, tg);
+        bk::hc_post(norm_buf, x, cf, bk::kHcCoef, R, E, out, stream_);
+    }
+
     bool attention(int l, int64_t pos0, int R, std::string& err, bool fuse_hc = false);
 
     // The attention of R rows in three phases: the query and key products (kQuery: no position in them), the cache rows, the
@@ -739,6 +807,8 @@ private:
     int32_t img_start_ = 0;              // the first position of the block being fed
     int img_nx_ = 1, img_j_ = 0;         // its columns (newline included) and the row of its first run row
     int last_rows_ = 0;
+    int64_t cap_prompt_n_ = 0;
+    uint8_t bga2_gate_ = 1;
     // prompt timing (host wall time at the sync points): the work queued before a layer's MoE, the MoE itself, the Engram's reads
     double t_pre_ms_ = 0, t_moe_ms_ = 0, t_eng_ms_ = 0, t_build_ms_ = 0, t_issue_ms_ = 0, t_att_ms_ = 0, t_ffn_ms_ = 0;
     double t_eng_read_ms_ = 0, t_eng_norm_ms_ = 0;

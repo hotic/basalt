@@ -54,6 +54,8 @@ protected:
     int64_t reply_drawn() const { return req_reply > 0 && req_reply < n ? n - req_reply : 0; }
     std::string req_grammar_text{};   // grammar=<compact ASCII JSON, spaces as \u0020>: the request's grammar (--grammar on)
     int req_cvec{};
+    bool req_cvec_given{};
+    int req_bga2{-1};
     float req_relax{};
     int req_ppl{};
     int req_ppl_t{};
@@ -80,6 +82,7 @@ protected:
     std::vector<int32_t> ids32{};
     Clock::time_point r0{};
     bool want_cvec{};
+    bool want_bga2{};
     int slot_b{};
     bool in_slot{};
     bool slot_swapped{};
@@ -230,8 +233,11 @@ protected:
     // ---- restoring a conversation: what it does to the model's sessions.  Per request.
     /// `cvec=0|1`: whether this request runs the control vector the engine loaded (on when the key is absent).
     virtual bool cvec_wanted() const { return req_cvec != 0; }
+    virtual bool bga2_wanted() const;
     /// Switch the loaded vector to `want_cvec` before the prompt is read.
     virtual void set_cvec() {}
+    /// Apply this request's frozen BGA2 gate to the session (true if native per-token/per-session gating is supported).
+    virtual bool apply_session_bga2(bool) { return false; }
     virtual void select_view() {}
     virtual bool slot_draft_in(int) { return true; }
     virtual void drop_stale_reuse() {}

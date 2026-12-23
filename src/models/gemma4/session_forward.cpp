@@ -17,7 +17,7 @@ int64_t Session::full_keys_of(int64_t last) {
 
 // A call's tokens and positions to the card (pos0.., or every row's own in `positions`); returns the full layers'
 // launch bound.
-int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions) {
+int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions, const uint8_t* gates) {
     const int slot = (int) (stage_n_++ % kStage);
     core::window_sync::host_sync(stage_ev_[slot]);
     const int R = x_->R;
@@ -29,6 +29,14 @@ int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int3
         last = std::max<int64_t>(last, io[R + i]);
     }
     cudaMemcpyAsync(x_->io, io, (size_t) 2 * R * 4, cudaMemcpyHostToDevice, stream_);
+    if (bk::gated_ablation().loaded() && x_->bga2_gate != nullptr) {
+        if (gates != nullptr) {
+            cudaMemcpyAsync(x_->bga2_gate, gates, (size_t) rows, cudaMemcpyHostToDevice, stream_);
+        } else {
+            std::vector<uint8_t> gbuf((size_t) rows, bga2_gate_);
+            cudaMemcpyAsync(x_->bga2_gate, gbuf.data(), (size_t) rows, cudaMemcpyHostToDevice, stream_);
+        }
+    }
     cudaEventRecord(stage_ev_[slot], stream_);
     return full_keys_of(last);
 }
@@ -162,7 +170,13 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
         attn_rows(a, qd, rows);
         product(w.o, x.tmp, E, rows);
         // the parallel dense MLP and routed MoE branches read x.x independently and join before ffn_end
-        add_norm(x.x, x.tmp, w.post_attn, g_.rms_eps, rows, E, stream_);
+        if (bk::gated_ablation().covers(l, 0)) {
+            post_norm_inplace(x.tmp, w.post_attn, g_.rms_eps, rows, E, stream_);
+            bk::gated_ablation_bo(x.tmp, l, 0, rows, E, stream_, x.bga2_gate);
+            add_residual_norm(x.x, x.tmp, nullptr, nullptr, g_.rms_eps, nullptr, nullptr, rows, E, stream_);
+        } else {
+            add_norm(x.x, x.tmp, w.post_attn, g_.rms_eps, rows, E, stream_);
+        }
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.scalar = w.scalar, fe.eps = g_.rms_eps;
         if (g_.moe()) {   // fork routed MoE onto moe_stream_ while stream_ runs the dense MLP concurrently
@@ -198,12 +212,23 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
         gelu_pack(x.g, x.u, rows, g_.n_ff, F, F, x.act, stream_);
         product(w.down, x.mlp, E, rows);
         if (g_.moe()) cudaStreamWaitEvent(stream_, join_ev_, 0);
-        if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
-            fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+        if (bk::gated_ablation().covers(l, 1)) {
+            fe.bo_out = x.mlp;
+            ffn_end(fe, rows, E, stream_);
+            bk::gated_ablation_bo(x.mlp, l, 1, rows, E, stream_, x.bga2_gate);
+            if (l + 1 < g_.n_layers) {
+                add_residual_norm(x.x, x.mlp, w.scalar, m_.layer(l + 1).attn_norm, g_.rms_eps, x.act, nullptr, rows, E, stream_);
+            } else {
+                add_residual_norm(x.x, x.mlp, w.scalar, m_.output_norm(), g_.rms_eps, nullptr, x.xn, rows, E, stream_);
+            }
         } else {
-            fe.next_w = m_.output_norm(), fe.xn = x.xn;
+            if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
+                fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+            } else {
+                fe.next_w = m_.output_norm(), fe.xn = x.xn;
+            }
+            ffn_end(fe, rows, E, stream_);
         }
-        ffn_end(fe, rows, E, stream_);
     }
     if (tap) cudaMemcpyAsync(tap, x.xn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
     if (head <= 0) return;

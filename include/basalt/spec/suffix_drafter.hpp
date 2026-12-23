@@ -16,6 +16,7 @@
 // last_match, and every rebuild of the history clears it.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -23,6 +24,85 @@
 #include <vector>
 
 namespace basalt::spec {
+
+/// Bounded cross-request ring buffer of committed generated output tokens (8-gram and 4-gram index).
+class SharedHistory {
+public:
+    static constexpr size_t kDefaultCapacity = 65536;
+    static constexpr uint64_t kEnd = ~0ull;
+
+    /// Per-sequence tail state linking consecutive committed tokens from one response.
+    struct Cursor {
+        uint64_t pos[8] = {};
+        int32_t tok[8] = {};
+        int len = 0;
+
+        void reset() { len = 0; }
+        void push(uint64_t p, int32_t t) {
+            if (len == 8) {
+                for (int i = 0; i < 7; ++i) {
+                    pos[i] = pos[i + 1];
+                    tok[i] = tok[i + 1];
+                }
+            } else {
+                ++len;
+            }
+            pos[len - 1] = p;
+            tok[len - 1] = t;
+        }
+    };
+
+    explicit SharedHistory(size_t capacity = kDefaultCapacity);
+
+    void clear();
+    void append(Cursor& seq, int32_t token);
+    /// Look up up to `max_k` continuation tokens for the tail `context[0..n)`.
+    /// Sets `*match_out` to 8 or 4 when matched, or 0 otherwise.
+    int lookup(const int32_t* context, size_t n, int max_k, int32_t* out, int* match_out = nullptr,
+               int max_match = 32) const;
+
+    size_t capacity() const { return ring_.size(); }
+    size_t eight_size() const { return eight_.count; }
+    size_t four_size() const { return four_.count; }
+    bool enabled() const { return enabled_; }
+    void set_enabled(bool on) { enabled_ = on; }
+
+private:
+    struct RingEntry {
+        uint64_t next = kEnd;
+        uint64_t prev = kEnd;
+        int32_t id = 0;
+    };
+
+    template <int N>
+    struct GramMap {
+        struct Bucket {
+            uint64_t pos = kEnd;
+            std::array<int32_t, N> key{};
+        };
+        std::vector<Bucket> buckets;
+        size_t mask = 0;
+        size_t count = 0;
+
+        void init(size_t table_cap);
+        void clear();
+        uint64_t find(const std::array<int32_t, N>& k) const;
+        void upsert_max(const std::array<int32_t, N>& k, uint64_t pos);
+        void erase_if_eq(const std::array<int32_t, N>& k, uint64_t pos);
+    };
+
+    uint64_t start() const { return end_ > ring_.size() ? end_ - ring_.size() : 0; }
+    size_t slot(uint64_t pos) const { return (size_t) (pos & (ring_.size() - 1)); }
+    bool live(uint64_t pos) const { return pos >= start() && pos < end_; }
+    void expire();
+    int continuation(uint64_t pos, int order, int max_k, int32_t* out) const;
+
+    std::vector<RingEntry> ring_;
+    GramMap<8> eight_;
+    GramMap<4> four_;
+    uint64_t end_ = 0;
+    bool enabled_ = true;
+};
 
 class SuffixDrafter {
 public:
@@ -59,6 +139,10 @@ public:
     /// Add tokens to the history (the prompt, then every accepted token).
     void append(const int32_t* tokens, size_t n);
     void append(int32_t token) { append(&token, 1); }
+    /// Attach an optional cross-request SharedHistory ring (null detaches).
+    void attach_shared(SharedHistory* shared) { shared_ = shared; seq_cursor_.reset(); }
+    /// Append a committed output token to both local history and attached SharedHistory.
+    void append_output(int32_t token);
 
     /// Write up to `max_k` proposed next tokens to `out`; returns how many (0 = no match of at least min_match).
     /// Idempotent: repeated calls without an append() in between return the same proposals.
@@ -103,6 +187,8 @@ private:
     /// per accepted token by append() and re-verified backwards by every proposal. 0 means no active cursor, which
     /// is a safe sentinel: a search locks only a source min_match_ deep or deeper, and that leaves next >= min_match_.
     size_t cursor_next_ = 0;
+    SharedHistory* shared_ = nullptr;
+    SharedHistory::Cursor seq_cursor_{};
 };
 
 }  // namespace basalt::spec

@@ -6,6 +6,7 @@ import time
 import uuid
 
 from serve.api.grammar import GBNF_MAX_GROUP_DEPTH, REQUEST_KEY as GRAMMAR_KEY, gbnf_group_depth
+from serve.api.bga2 import REQUEST_KEY as BGA2_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
 from serve.frontend import anthropic_to_messages, forced_call, media_of
@@ -62,7 +63,8 @@ class RawRoutes:
         for k in ("temperature", "top_p", "min_p", "top_k", "presence_penalty", "frequency_penalty",
                   "repetition_penalty", "penalty_last_n", "seed", "tfs", "typical", "top_a",
                   "xtc_threshold", "xtc_probability", "dynatemp_min", "dynatemp_max", "dynatemp_exponent",
-                  "smoothing_factor", "smoothing_curve", "thinking_temperature"):
+                  "smoothing_factor", "smoothing_curve", "thinking_temperature",
+                  "experimental_speed_projection", BGA2_KEY):
             v = g(k)
             if v is not None:
                 s[k] = v

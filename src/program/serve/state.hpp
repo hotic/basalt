@@ -360,6 +360,7 @@ public:
     uint64_t check_bytes{};
     uint64_t check_clock{};
     bool cvec_cached{};
+    bool bga2_cached{};
     std::optional<basalt::core::ConversationCache> conversations;
     // Only the serve thread handles the live model and the recycle pool. The worker publishes storage in its job.
     std::shared_ptr<basalt::core::ConversationPrefault> park_prefault_;
@@ -420,7 +421,7 @@ public:
         return "auto";
     }
     basalt::core::ConversationFloor disk_floor{};
-    bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec);
+    bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec, bool bga2 = false);
     int64_t pp_total{};
     int64_t pp_from{};
     int64_t pp_next_check{};
@@ -479,7 +480,7 @@ public:
         int64_t held = 0;    ///< the tokens it holds
         bool turn = false;   ///< the prompt keeps the latest turn, even if the client omitted the reply's thinking
     };
-    std::vector<SlotMeet> slot_meets(const std::vector<int32_t>& prompt, bool media) const;
+    std::vector<SlotMeet> slot_meets(const std::vector<int32_t>& prompt, bool media, int want_bga2 = -1) const;
     /// Holds a prompt and returns its handle.
     uint64_t hold_prompt(HeldPrompt&& p);
     /// PROMPTI [img] <id,id,...>, from the input thread: held and answered.
@@ -524,6 +525,7 @@ public:
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
         Clock::time_point idle_wall{}; ///< the wall clock when it last became idle (idle_expired)
         bool cvec = true;              ///< the control vector setting `ids` were read with
+        bool bga2 = false;             ///< the BGA2 soft-gate setting `ids` were read with
         std::vector<ImgKey> imgs;      ///< the pictures in `ids`: a later request reuses them only with the same ones
         // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's header): a
         // client's next turn renders the history again without this reply's thinking, so it matches the slot's
@@ -654,7 +656,7 @@ public:
     struct SoloBook {
         std::vector<int32_t> live;
         std::vector<ImgKey> live_imgs;
-        bool live_ok = false, cvec = true;
+        bool live_ok = false, cvec = true, bga2 = false;
         std::vector<ConvCheckpoint> checks;
     };
     SoloBook* solo_out{};
@@ -676,6 +678,7 @@ public:
     }
     std::vector<ConvCheckpoint>& solo_checks() { return solo_out != nullptr ? solo_out->checks : checks; }
     bool solo_cvec() const { return solo_out != nullptr ? solo_out->cvec : cvec_cached; }
+    bool solo_bga2() const { return solo_out != nullptr ? solo_out->bga2 : bga2_cached; }
     bool solo_busy{};                    ///< a request reads or decodes in the solo session
     double solo_idle_busy{};             ///< the busy clock when the solo conversation last became idle
     double solo_park_noted = -1;         ///< as BSlot::park_noted

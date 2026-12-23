@@ -1,5 +1,6 @@
 // src/models/qwen35/loaded.cpp - the Qwen3.5 loader's members: planning, loading, card splits and the sessions it makes.
 #include "models/qwen35/loaded.hpp"
+#include "basalt/kernels/gated_ablation.hpp"
 #include "models/qwen35/sizing.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -405,6 +406,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     }
     model_ = dense::make_model(g, w, o, err);
     if (!model_) return false;
+    if (!basalt::kernels::gated_ablation_load_env(g.n_layers, g.n_embd, err)) return false;
     if (many) {
         std::vector<int> devs;
         devs.reserve(req.gpus.cards.size());

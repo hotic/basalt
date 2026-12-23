@@ -1,6 +1,7 @@
 // src/models/museglimmer/session_prompt.cpp - a Muse Glimmer session's prompt: the chunks of the canonical grid.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/prefill/act_capture.hpp"
 #include "basalt/vision/video.hpp"
 
 namespace basalt::models::museglimmer {
@@ -17,6 +18,14 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
+    const int64_t total_n = r.total_tokens > 0 ? r.total_tokens : r.n_tokens;
+    const bool capturing = prefill::act_capture_enabled();
+    if (capturing && r.pos == 0) prefill::act_capture_begin_prompt(total_n, 0, g_.n_layers, g_.n_embd);
+    struct CapGuard {
+        Session& self;
+        PromptPath& prompt;
+        ~CapGuard() { self.cap_prompt_n_ = 0; prompt.set_cap_prompt(0); }
+    } cap_guard{*this, sh_->prompt};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     std::string err;
@@ -28,6 +37,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
         if ((at + n - 1) % kChunk >= kRows) {   // the prompt path
+            sh_->prompt.set_bga2_gate(bga2_gate_ != 0);
+            sh_->prompt.set_cap_prompt(capturing ? total_n : 0);
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at);
                 else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
@@ -41,15 +52,21 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             head_rows_ = 0;     // no logits for these rows
         } else if (r.beside) {   // the side scratch, launched direct (a graph holds the scratch it was captured on)
             if (!sh_->side) return {model::Status::Error, "museglimmer: a chunk beside the windows of a start without them"};
+            cap_prompt_n_ = capturing ? total_n : 0;
+            cap_pos0_ = at;
             x_ = sh_->side.get();
             const int64_t keys = stage(r.tokens + t0, n, at, nullptr);
             body(n, 0, keys, logits_);
             draft_commit(x_->draft.dacc, n, at, stream_);
             x_ = sh_.get();
+            cap_prompt_n_ = 0;
             if (!check(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         } else {
+            cap_prompt_n_ = capturing ? total_n : 0;
+            cap_pos0_ = at;
             if (!forward(r.tokens + t0, n, at, 0, err)) return {model::Status::Error, "museglimmer: " + err};
+            cap_prompt_n_ = 0;
             draft_commit(x_->draft.dacc, n, at, stream_);
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             ++windows;
@@ -149,12 +166,15 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     for (int t0 = 0; t0 < n_rows;) {   // pieces of the canonical grid, as prefill_chunk reads a prompt
         const int64_t at = pos + t0;
         const int n = (int) std::min<int64_t>(n_rows - t0, (at / kChunk + 1) * kChunk - at);
+        sh_->prompt.set_bga2_gate(bga2_gate_ != 0);
+        sh_->prompt.set_cap_prompt(0);
         try {
             if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_);
         } catch (const std::exception& e) {
             return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};
         }
+        if (ds_) sh_->prompt.draft_commit(*ds_, n, at, stream_);
         if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
         hist_.insert(hist_.end(), (size_t) n, g_.image_token);
         t0 += n;

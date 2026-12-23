@@ -2,6 +2,7 @@
 #include "prefix_anchor.hpp"
 #include "prompt_parts.hpp"
 #include "state.hpp"
+#include "basalt/kernels/gated_ablation.hpp"
 
 namespace basalt::program::serve {
 
@@ -12,12 +13,17 @@ const std::vector<int32_t>* Runtime::idle_ids(int b) const {
     return bs[(size_t) b].cached && !bs[(size_t) b].ids.empty() ? &bs[(size_t) b].ids : nullptr;
 }
 
-std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& prompt, bool media) const {
+std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& prompt, bool media, int want_bga2) const {
     std::vector<SlotMeet> out(bs.size());
     const auto bytes = [this](int32_t id) { return token_bytes(id); };
+    const bool filter_bga2 = basalt::kernels::gated_ablation().loaded() && want_bga2 >= 0;
     for (size_t b = 0; b < bs.size(); ++b) {
         const std::vector<int32_t>* h = idle_ids((int) b);
         if (h == nullptr) continue;
+        if (filter_bga2) {
+            const bool slot_bga2 = (b == 0 && slot0_solo() && live_ok && !live.empty()) ? bga2_cached : bs[b].bga2;
+            if (slot_bga2 != (want_bga2 != 0)) continue;
+        }
         out[b].held = (int64_t) h->size();
         const int64_t n = (int64_t) prompt.size();
         const int64_t shared = shared_start(prompt.data(), n, h->data(), (int64_t) h->size());
@@ -106,8 +112,13 @@ void Runtime::prompt_command(const std::string& cmd) {
         }
         p = it->second;
     }
+    int want_bga2 = -1;
+    if (const size_t bp = cmd.find("bga2="); bp != std::string::npos)
+        want_bga2 = std::atoi(cmd.c_str() + bp + 5) != 0 ? 1 : 0;
+    else if (basalt::kernels::gated_ablation().loaded())
+        want_bga2 = basalt::kernels::gated_ablation_default_gate() ? 1 : 0;
     std::string reply = "PMATCH " + std::to_string((unsigned long long) handle);
-    for (const SlotMeet& m : slot_meets(p.ids, p.media))
+    for (const SlotMeet& m : slot_meets(p.ids, p.media, want_bga2))
         reply += " " + std::to_string((long long) m.match) + ":" + std::to_string((long long) m.held) +
                  (m.turn ? ":turn" : "");
     std::printf("%s\n", reply.c_str());

@@ -174,7 +174,7 @@ bool mtp_chunk(Model& m, SessionState& st, const float* hid, const int32_t* tok,
     chunk_act(m, cat, d.fc.type, 2 * H, n, s);
     gemm(m, d.fc, b.tmp, n, s);
     kernels::to_bf16(b.tmp, residual(b), (int64_t) n * H, s);   // the chunk path's residual is BF16
-    chunk_attn(m, d.layer, st.mtp_kc, st.mtp_vc, n, c0, s, mtp_cells(st), true);
+    chunk_attn(m, st, d.layer, -1, st.mtp_kc, st.mtp_vc, n, c0, s, mtp_cells(st), true);
     return cuda_ok("drafter history", err);
 }
 
@@ -202,9 +202,9 @@ void mtp_body(Model& m, SessionState& st, const float* hid, const int32_t* tok, 
     mtp_input(m, b.tmp, hid, b.cat, n, s);
     prod(m, d.fc, wact(m, b.cat, d.fc.type, 2 * H, n, s), b.tmp, n, s);
     kernels::to_bf16(b.tmp, b.x, (int64_t) n * H, s);
-    win_attn(m, d.layer, st.mtp_kc, st.mtp_vc, n, c0, s, mtp_cells(st));
+    win_attn(m, d.layer, -1, st.mtp_kc, st.mtp_vc, n, c0, s, mtp_cells(st));
     if (out) {
-        win_ffn(m, d.layer, n, s);
+        win_ffn(m, d.layer, -1, n, s);
         // the head's first rows (scaled), of which the last is read: the drafter's pick is a proposal, so it scores fewer rows
         const int64_t nv = mtp_vocab(m);
         const Linear& hd = m.mtp_head.w ? m.mtp_head : m.w.head;   // (its NVFP4 copy has the nv rows alone)
@@ -293,8 +293,8 @@ bool mtp_batch(Model& m, const MtpRow* rows, int S, cudaStream_t s, std::string&
         mtp_input(m, b.tmp, b.y, b.cat, S, s);
         prod(m, d.fc, wact(m, b.cat, d.fc.type, 2 * H, S, s), b.tmp, S, s);
         kernels::to_bf16(b.tmp, b.x, (int64_t) S * H, s);
-        batch_attn(m, d.layer, -1, S, total_tiles, ntl, s);
-        win_ffn(m, d.layer, S, s);
+        batch_attn(m, d.layer, -1, -1, S, total_tiles, ntl, s);
+        win_ffn(m, d.layer, -1, S, s);
         const int64_t nv = mtp_vocab(m);
         const Linear& hd = m.mtp_head.w ? m.mtp_head : m.w.head;
         const void* hq = wnorm(m, b.x, d.norm, b.xn, hd.type, H, S, g.eps, s);
@@ -364,7 +364,7 @@ bool mtp_history_batch(Model& m, const MtpHist* hs, int S, cudaStream_t s, std::
         mtp_input(m, b.tmp, b.y, b.cat, rows, s);
         prod(m, d.fc, wact(m, b.cat, d.fc.type, 2 * H, rows, s), b.tmp, rows, s);
         kernels::to_bf16(b.tmp, b.x, (int64_t) rows * H, s);
-        batch_attn(m, d.layer, -1, rows, total_tiles, ntl, s);
+        batch_attn(m, d.layer, -1, -1, rows, total_tiles, ntl, s);
     }
     if (m.ws_done) cudaEventRecord(m.ws_done, s);
     return cuda_ok("batched drafter history", err);

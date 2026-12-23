@@ -125,6 +125,16 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
 }
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
+    bga2_gate_ = r.bga2_gate;
+    if (basalt::kernels::gated_ablation().loaded()) {
+        const int n_g = std::min(r.n_tokens, kMaxWindow);
+        std::vector<uint8_t> g((size_t) n_g, bga2_gate_);
+        for (int c = 0; c < nc_; ++c) {
+            if (!bga2_gate_dev_[c]) continue;
+            const core::OnDevice on_c(m_.card_device(c));
+            cudaMemcpyAsync(bga2_gate_dev_[c], g.data(), g.size(), cudaMemcpyHostToDevice, stream_on(c));
+        }
+    }
     LossyWindow lossy(*this);
     in_prompt_ = false;
     if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};

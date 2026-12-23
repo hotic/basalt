@@ -101,6 +101,8 @@ public:
     void set_head_chunk(int64_t tokens) { head_chunk_ = tokens; }
     /// The block drafter's taps: when a chunk completes layer l (one of `layers`, slot k), the mean of the streams of its
     /// last min(T, rows) rows goes to taps + r * ld + k * n_embd (r from 0); on_chunk reads them.  Null: none.
+    void set_bga2_gate(bool on) { bga2_gate_host_ = on ? 1 : 0; }
+    const uint8_t* bga2_gate_dev() const { return bga2_gate_dev_; }
     void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
         df_taps_ring_.clear();
         df_tap_slot_ = 0;
@@ -305,7 +307,10 @@ private:
     Prefill* next_ = nullptr;
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
-    bool rows_in_place_ = false;        ///< the next run's rows are in this stage's own buffers (continue_in_place)
+    bool rows_in_place_ = false;
+    uint8_t bga2_gate_host_ = 1;
+    uint8_t* bga2_gate_dev_ = nullptr;
+    int64_t bga2_gate_cap_ = 0;        ///< the next run's rows are in this stage's own buffers (continue_in_place)
     bool keep_last_ = false;            ///< set_keep_last
 
     std::string next_err_;

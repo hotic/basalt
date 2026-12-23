@@ -116,6 +116,8 @@ public:
 
     // `rank`: the card of a --gpu-mode tensor pair (0 the main card); one card and peer use rank 0 only.
     const std::vector<BlockWeights>& blocks(int rank = 0) const { return blocks_[rank]; }
+    int64_t bga_layers() const { return bga_layers_; }
+    int64_t block_sublayer0(size_t bi) const { return bi < block_sub0_.size() ? block_sub0_[bi] : 0; }
     const MtpWeights* mtp(int rank = 0) const { return mtp_ ? &mtp_w_[rank] : nullptr; }
     const uint16_t* embedding() const { return embd_dev_; }
     const uint16_t* embedding_host() const { return embd_host_; }   ///< null when the table is in VRAM
@@ -288,6 +290,8 @@ private:
     KvFmt kv_ = KvFmt::Fp8;
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
+    int64_t bga_layers_ = 0;
+    std::vector<int64_t> block_sub0_;
     int reserve_mib_ = 0;
     uint64_t prompt_reserve_bytes_ = 0;
     std::unique_ptr<core::ExpertTier> tier_;

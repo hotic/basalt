@@ -9,6 +9,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
+#include "basalt/kernels/gated_ablation.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/layer_ops.hpp"
@@ -773,7 +774,16 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     const bool split_ok = split_open(req.gpus, err);
     req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
     if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
-    if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
+    const char* eram_env = std::getenv("BASALT_ENGRAM_RAM");
+    const bool ram_engram = (req.ple_io == "ram") || (eram_env != nullptr && eram_env[0] == '1');
+    if (!load(reads, ram_engram, err)) return {model::Status::Error, "deepseek41: " + err};
+    if (!kernels::gated_ablation_load_env(g.n_layers, g.n_embd, err))
+        return {model::Status::Error, "deepseek41: " + err};
+    if (cards() > 1) {
+        const core::OnDevice on_peer(card_device(1));
+        if (!kernels::gated_ablation_replicate(err))
+            return {model::Status::Error, "deepseek41: " + err};
+    }
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
     // the first session (the drafter takes its memory with it), then the KV pool and the expert tier, sized from what it
     // leaves, opened by the first session; what those share queues its reads in the start's plan. The slots beside it are

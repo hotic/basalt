@@ -273,7 +273,7 @@ bool Session::layer_replayed(int l, int64_t pos0, int R, const bk::HcPlainArgs& 
                 bk::hc_pre_rms_norm(xa, coef_, bk::kHcCoef, F(l, "attn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
                 std::string e;
                 attention_step(l, pos0, R, 0, e, kQuery | kCells | kDevMeta | kOutput | kRaw);
-                add_norm_hc_post(attn_raw_, nullptr, F(l, "post_attention_norm.weight"), g_.rms_eps, xa, coef_, bk::kHcCoef, R, E, xb, stream_);
+                norm_ablate_hc_post(l, 0, attn_raw_, nullptr, nullptr, attn_, F(l, "post_attention_norm.weight"), xa, xb, R);
                 bk::hc_mixes_plain(xb, F(l, "hc_ffn_fn.weight"), F(l, "hc_ffn_scale.weight"), F(l, "hc_ffn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
                 bk::hc_pre_rms_norm(xb, coef_, bk::kHcCoef, F(l, "ffn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
                 moe_head(l, R, false);
@@ -293,7 +293,7 @@ bool Session::layer_replayed(int l, int64_t pos0, int R, const bk::HcPlainArgs& 
     if (!replay(l, R, 1, [&] {
             std::string e;
             attention_step(l, pos0, R, 0, e, kOutput | kRaw);
-            add_norm_hc_post(attn_raw_, nullptr, F(l, "post_attention_norm.weight"), g_.rms_eps, xa, coef_, bk::kHcCoef, R, E, xb, stream_);
+            norm_ablate_hc_post(l, 0, attn_raw_, nullptr, nullptr, attn_, F(l, "post_attention_norm.weight"), xa, xb, R);
             bk::hc_mixes_plain(xb, F(l, "hc_ffn_fn.weight"), F(l, "hc_ffn_scale.weight"), F(l, "hc_ffn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
             bk::hc_pre_rms_norm(xb, coef_, bk::kHcCoef, F(l, "ffn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
             moe_head(l, R, false);
@@ -307,7 +307,7 @@ bool Session::layer_replayed(int l, int64_t pos0, int R, const bk::HcPlainArgs& 
     xb = Xn_;
     if (!replay(l, R, 2, [&] {
             gemm(T(l, "ffn_routed_up.weight"), lat_out_, moe_out_, g_.n_latent, g_.n_embd, R);
-            add_norm_hc_post(moe_out_, sh_, F(l, "post_ffw_norm.weight"), g_.rms_eps, xa, coef_, bk::kHcCoef, R, E, xb, stream_);
+            norm_ablate_hc_post(l, 1, moe_out_, sh_, mlp_, mlp2_, F(l, "post_ffw_norm.weight"), xa, xb, R);
         }, err))
         return false;
     std::swap(X_, Xn_);
@@ -342,7 +342,7 @@ bool Session::layer_batched(int l, int64_t pos0, int R, const bk::HcPlainArgs& h
     if (!replay_in(sc_->gbx, m_.batch_rows(), l, Rb, 1, [&] {
             std::string e;
             attention_step(l, pos0, Rb, 0, e, kOutput | kTail | kRaw);
-            add_norm_hc_post(attn_raw_, nullptr, F(l, "post_attention_norm.weight"), g_.rms_eps, xa, coef_, bk::kHcCoef, Rb, E, xb, stream_);
+            norm_ablate_hc_post(l, 0, attn_raw_, nullptr, nullptr, attn_, F(l, "post_attention_norm.weight"), xa, xb, Rb);
             bk::hc_mixes_plain(xb, F(l, "hc_ffn_fn.weight"), F(l, "hc_ffn_scale.weight"), F(l, "hc_ffn_base.weight"), Rb, 8, hc, hcws_, coef_, stream_);
             bk::hc_pre_rms_norm(xb, coef_, bk::kHcCoef, F(l, "ffn_norm.weight"), Rb, E, g_.rms_eps, cur_, xn_, stream_);
             moe_head(l, Rb, false);
@@ -355,7 +355,7 @@ bool Session::layer_batched(int l, int64_t pos0, int R, const bk::HcPlainArgs& h
     xb = Xn_;
     if (!replay_in(sc_->gbx, m_.batch_rows(), l, Rb, 2, [&] {
             gemm(T(l, "ffn_routed_up.weight"), lat_out_, moe_out_, g_.n_latent, g_.n_embd, Rb);
-            add_norm_hc_post(moe_out_, sh_, F(l, "post_ffw_norm.weight"), g_.rms_eps, xa, coef_, bk::kHcCoef, Rb, E, xb, stream_);
+            norm_ablate_hc_post(l, 1, moe_out_, sh_, mlp_, mlp2_, F(l, "post_ffw_norm.weight"), xa, xb, Rb);
         }, err))
         return false;
     std::swap(X_, Xn_);

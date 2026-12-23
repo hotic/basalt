@@ -112,11 +112,18 @@ bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows
         bk::hc_mixes_plain(X_, F(l, "hc_attn_fn.weight"), F(l, "hc_attn_scale.weight"), F(l, "hc_attn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
         bk::hc_pre_rms_norm(X_, coef_, bk::kHcCoef, F(l, "attn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
         if (diag(l)) dump("attn_norm-" + std::to_string(l), xn_, (int64_t) R * E);
-        const bool fuse_hc = m_.diag_dump().empty() && E == 3072;
+        const bool cap = cap_prompt_n_ > 0 && basalt::prefill::act_capture_enabled();
+        const bool fuse_hc = m_.diag_dump().empty() && E == 3072 && !cap;
         const double ta = now_ms();
         if (!attention(l, pos0, R, err, fuse_hc)) return false;
         t_att_ms_ += now_ms() - ta;
-        if (!fuse_hc) bk::hc_post(attn_, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
+        if (!fuse_hc) {
+            if (cap_prompt_n_ > 0 && basalt::prefill::act_capture_enabled())
+                basalt::prefill::act_capture_site(l, 0, attn_, nullptr, cur_, pos0, R, cap_prompt_n_, g_.n_layers, E, stream_);
+            if (basalt::kernels::gated_ablation().covers(l, 0) && (big_.rows == 0 || bga2_gate_ != 0))
+                basalt::kernels::gated_ablation_bo(attn_, l, 0, R, E, stream_, big_.rows > 0 ? nullptr : (sc_ ? sc_->bga2_gate : nullptr));
+            bk::hc_post(attn_, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
+        }
         std::swap(X_, Xn_);
         if (diag(l)) dump("hc_attn_out-" + std::to_string(l), X_, (int64_t) R * 4 * E);
         bk::hc_mixes_plain(X_, F(l, "hc_ffn_fn.weight"), F(l, "hc_ffn_scale.weight"), F(l, "hc_ffn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
@@ -127,11 +134,15 @@ bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows
         t_ffn_ms_ += now_ms() - tf;
         if (fuse_hc) {
             if (l < g_.n_dense)
-                add_norm_hc_post(mlp_, nullptr, F(l, "post_ffw_norm.weight"), g_.rms_eps, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
+                norm_ablate_hc_post(l, 1, mlp_, nullptr, mlp_, mlp2_, F(l, "post_ffw_norm.weight"), X_, Xn_, R);
             else
-                add_norm_hc_post(moe_out_, sh_, F(l, "post_ffw_norm.weight"), g_.rms_eps, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
+                norm_ablate_hc_post(l, 1, moe_out_, sh_, mlp_, mlp2_, F(l, "post_ffw_norm.weight"), X_, Xn_, R);
         } else {
             bk::rms_norm_rows(mlp_, F(l, "post_ffw_norm.weight"), mlp2_, R, E, g_.rms_eps, stream_);
+            if (cap_prompt_n_ > 0 && basalt::prefill::act_capture_enabled())
+                basalt::prefill::act_capture_site(l, 1, mlp2_, nullptr, cur_, pos0, R, cap_prompt_n_, g_.n_layers, E, stream_);
+            if (basalt::kernels::gated_ablation().covers(l, 1) && (big_.rows == 0 || bga2_gate_ != 0))
+                basalt::kernels::gated_ablation_bo(mlp2_, l, 1, R, E, stream_, big_.rows > 0 ? nullptr : (sc_ ? sc_->bga2_gate : nullptr));
             if (diag(l)) dump("ffn_out-" + std::to_string(l), mlp2_, (int64_t) R * E);
             bk::hc_post(mlp2_, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
         }
@@ -187,11 +198,18 @@ bool Session::run_layers_range(const int32_t* tokens, int R, int64_t pos0, int l
         }
         bk::hc_mixes_plain(X_, F(l, "hc_attn_fn.weight"), F(l, "hc_attn_scale.weight"), F(l, "hc_attn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
         bk::hc_pre_rms_norm(X_, coef_, bk::kHcCoef, F(l, "attn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
-        const bool fuse_hc = E == 3072;
+        const bool cap = cap_prompt_n_ > 0 && basalt::prefill::act_capture_enabled();
+        const bool fuse_hc = E == 3072 && !cap;
         const double ta = now_ms();
         if (!attention(l, pos0, R, err, fuse_hc)) return false;
         t_att_ms_ += now_ms() - ta;
-        if (!fuse_hc) bk::hc_post(attn_, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
+        if (!fuse_hc) {
+            if (cap_prompt_n_ > 0 && basalt::prefill::act_capture_enabled())
+                basalt::prefill::act_capture_site(l, 0, attn_, nullptr, cur_, pos0, R, cap_prompt_n_, g_.n_layers, E, stream_);
+            if (basalt::kernels::gated_ablation().covers(l, 0) && (big_.rows == 0 || bga2_gate_ != 0))
+                basalt::kernels::gated_ablation_bo(attn_, l, 0, R, E, stream_, big_.rows > 0 ? nullptr : (sc_ ? sc_->bga2_gate : nullptr));
+            bk::hc_post(attn_, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
+        }
         std::swap(X_, Xn_);
         bk::hc_mixes_plain(X_, F(l, "hc_ffn_fn.weight"), F(l, "hc_ffn_scale.weight"), F(l, "hc_ffn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
         bk::hc_pre_rms_norm(X_, coef_, bk::kHcCoef, F(l, "ffn_norm.weight"), R, E, g_.rms_eps, cur_, xn_, stream_);
@@ -200,11 +218,15 @@ bool Session::run_layers_range(const int32_t* tokens, int R, int64_t pos0, int l
         t_ffn_ms_ += now_ms() - tf;
         if (fuse_hc) {
             if (l < g_.n_dense)
-                add_norm_hc_post(mlp_, nullptr, F(l, "post_ffw_norm.weight"), g_.rms_eps, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
+                norm_ablate_hc_post(l, 1, mlp_, nullptr, mlp_, mlp2_, F(l, "post_ffw_norm.weight"), X_, Xn_, R);
             else
-                add_norm_hc_post(moe_out_, sh_, F(l, "post_ffw_norm.weight"), g_.rms_eps, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
+                norm_ablate_hc_post(l, 1, moe_out_, sh_, mlp_, mlp2_, F(l, "post_ffw_norm.weight"), X_, Xn_, R);
         } else {
             bk::rms_norm_rows(mlp_, F(l, "post_ffw_norm.weight"), mlp2_, R, E, g_.rms_eps, stream_);
+            if (cap_prompt_n_ > 0 && basalt::prefill::act_capture_enabled())
+                basalt::prefill::act_capture_site(l, 1, mlp2_, nullptr, cur_, pos0, R, cap_prompt_n_, g_.n_layers, E, stream_);
+            if (basalt::kernels::gated_ablation().covers(l, 1) && (big_.rows == 0 || bga2_gate_ != 0))
+                basalt::kernels::gated_ablation_bo(mlp2_, l, 1, R, E, stream_, big_.rows > 0 ? nullptr : (sc_ ? sc_->bga2_gate : nullptr));
             bk::hc_post(mlp2_, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
         }
         std::swap(X_, Xn_);

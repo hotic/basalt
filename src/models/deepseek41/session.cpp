@@ -5,6 +5,13 @@
 namespace basalt::models::deepseek41 {
 
 Session::~Session() {
+    for (int c = 0; c < 2; ++c) {
+        if (bga2_gate_dev_[c]) {
+            const core::OnDevice on_c(m_.card_device(c));
+            cudaFree(bga2_gate_dev_[c]);
+            bga2_gate_dev_[c] = nullptr;
+        }
+    }
     for (int c = 0; c < nc_; ++c) {
         set_card(c);
         if (drafter_ && c == drafter_card_ && stream_) drafter_->after_staging(stream_);
@@ -164,6 +171,10 @@ bool Session::init_card(int card, std::string& err) {
             return false;
         }
     const size_t n = (size_t) g_.n_embd;
+    if (cudaMalloc(&bga2_gate_dev_[card], (size_t) std::max(m_.batch_rows(), kMaxWindow)) != cudaSuccess) {
+        err = "out of device memory for bga2 gate";
+        return false;
+    }
     head_g_.assign((size_t) g_.n_layers * 2 * kMaxWindow * 2, nullptr);   // [lossy][T - 1][layer][with previous tail]
     tail_g_.assign((size_t) g_.n_layers * kMaxWindow, nullptr);
     constexpr int W = kMaxWindow;

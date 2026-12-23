@@ -22,6 +22,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from serve.api.bga2 import validate_startup_env
 
 if sys.version_info < (3, 12):
     print("[server] error: Python 3.12 or newer is required", file=sys.stderr)
@@ -687,6 +688,11 @@ def main() -> int:
     shared.config_text = ConfigText(shared.config_editor)
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
                     queue_timeout=a.queue_timeout, pool_spread=a.pool_spread)
+    if not a.mock_engine:
+        try:
+            validate_startup_env()
+        except ValueError as e:
+            fail(str(e))
     httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port, sock=listen)
     page_host, page_port = (web_host, a.web_port) if split else (a.host, a.port)
     here, page = url_host(a.host), f"http://{url_host(page_host)}:{page_port}/"

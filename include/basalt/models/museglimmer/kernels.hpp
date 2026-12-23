@@ -212,6 +212,32 @@ void add_norm(float* x, const float* y, const float* w, float eps, int rows, int
 /// by wgemm::norm_pack, in one kernel.
 void add_norm_pack(float* x, const float* y, const float* w, float eps, const float* w_next, float eps_next, void* act, int rows,
                    int width, void* stream);
+/// out[r] = rms(y[r], eps) * w (matching add_norm_kernel when ffn=false, or ffn_end_kernel when ffn=true).
+void post_norm_copy(const float* y, const float* w, float eps, float* out, int rows, int width, bool ffn, void* stream);
+/// Exact 0-ULP residual add (+ optional next-layer norm): whenever bo_after[i] == norm(raw_y)[i], executes the stock
+/// add_norm / add_norm_pack / ffn_end FMA bit-for-bit; otherwise injects x[i] + bo_after[i].
+void add_norm_bga(float* x, const float* raw_y, const float* bo_after, const float* w, float eps, const float* next_w,
+                  float eps_next, void* act, float* xn, int rows, int width, bool ffn, void* stream);
+
+/// Device tables for fused single-kernel linear BGA1/BGA2/BGA3 sublayer ablation.
+struct FusedBga {
+    const void* params = nullptr;        ///< const float4* [2*L*n_axes] = {w, c, floor, thresh}
+    const float* dir = nullptr;          ///< [2*L*n_axes*width]
+    const float* det = nullptr;          ///< [2*L*n_axes*width] (nullable)
+    const int* state = nullptr;          ///< [2]: state[0] flags/axes/modes
+    const uint8_t* token_gate = nullptr; ///< optional per-row gate [rows] (bit 0 = enable)
+    int site = 0;                        ///< 2 * layer + half
+};
+
+/// Fused single-kernel post-attention norm + Beryl gated ablation + 0-ULP residual add (prompt path).
+void add_norm_bga_fused(float* x, const float* y, const float* w, float eps, const FusedBga& bga, int rows, int width,
+                        void* stream);
+/// Fused single-kernel post-attention norm + Beryl gated ablation + 0-ULP residual add + next norm_pack (decode path).
+void add_norm_pack_bga_fused(float* x, const float* y, const float* w, float eps, const float* w_next, float eps_next,
+                             void* act, const FusedBga& bga, int rows, int width, void* stream);
+/// Fused single-kernel post-FFN norm + Beryl gated ablation + 0-ULP residual add + optional next norm (decode & prompt).
+struct FfnEnd;
+void ffn_end_bga_fused(const FfnEnd& f, const FusedBga& bga, int rows, int width, void* stream);
 /// The feed-forward's end: x = x + rms(mlp) * n_post (eps_post); with `next_w`, then the next step's input
 /// rms(x) * next_w (eps): as bf16 rows of window_gemm.hpp into `act`, or as fp32 rows into `xn`.
 struct FfnEnd {

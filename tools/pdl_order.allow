@@ -73,3 +73,11 @@ basalt::models::mistral5::gdp_gate_norm_kernel p+24                             
 # never written in the chain; the residual x and the attention output y are read after the wait
 basalt::models::museglimmer::add_norm_kernel p+16
 basalt::models::museglimmer::add_norm_pack_kernel p+16,p+32
+basalt::models::museglimmer::add_norm_bga_fused_kernel p+16
+basalt::models::museglimmer::add_norm_pack_bga_fused_kernel p+16,p+32
+
+# BGA2 runtime-gated ablation kernels stage read-only params, detector weights, state word, and scalar indices ahead of
+# pdl_wait(); producer buffers (bo at p+0, or x/bo at p+0/p+8 for add_bf16) are read only after pdl_wait().
+basalt::kernels::gated_ablation_bo_vec4_kernel p+8,p+16,p+24,p+32,p+40,p+48,p+64,p+68
+basalt::kernels::gated_ablation_bo_bf16_vec4_kernel p+8,p+16,p+24,p+32,p+40,p+48,p+64,p+68
+basalt::kernels::gated_ablation_add_bf16_vec4_kernel p+16,p+24,p+32,p+40,p+48,p+56,p+72,p+76

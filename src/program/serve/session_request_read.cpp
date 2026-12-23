@@ -274,6 +274,7 @@ Flow SessionRequest::read_to(int64_t to) {
         sl.idle_busy = runtime_.busy_now();
         sl.idle_wall = Clock::now();
         sl.cvec = runtime_.cvec_cached;
+        sl.bga2 = runtime_.bga2_cached;
         sl.imgs = runtime_.imgs_below(runtime_.req_imgs, at);
         sl.checks = share_chain(runtime_.checks);
         runtime_.live = sl.ids;
@@ -576,6 +577,7 @@ bool SessionRequest::yield_admission() {
     sb.ids.assign(ids32.begin(), ids32.begin() + at);
     sb.imgs = runtime_.imgs_below(runtime_.req_imgs, at);
     sb.cvec = runtime_.cvec_cached;
+    sb.bga2 = runtime_.bga2_cached;
     sb.cached = true;
     sb.partial = true;
     sb.partial_from0 = read_from == 0 || resumed_from0;

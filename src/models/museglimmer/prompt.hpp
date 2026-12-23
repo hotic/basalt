@@ -71,6 +71,8 @@ public:
     float* xn_rows() const { return tmp_; }    ///< the next STQ or 8-bit layer's normed input rows [kChunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
     float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
+    void set_bga2_gate(bool on) { bga2_on_ = on; }
+    void set_cap_prompt(int64_t total_n) { cap_prompt_n_ = total_n; }
 
 private:
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
@@ -114,6 +116,8 @@ private:
     int32_t* cpos_h_ = nullptr;                                 // (pinned staging)
     cudaEvent_t pace_[2] = {};         // a paced chunk's last two slices
     cudaStream_t beside_ = nullptr;
+    bool bga2_on_ = true;
+    int64_t cap_prompt_n_ = 0;
 };
 
 }  // namespace basalt::models::museglimmer

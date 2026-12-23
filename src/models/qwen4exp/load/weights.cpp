@@ -3,6 +3,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "basalt/kernels/gated_ablation.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -341,6 +342,13 @@ int weights(Context& context) {
                 basalt::log::error("basalt generate", "TP=2 rank 1 control vector: %s", ce.c_str());
                 return 1;
             }
+        }
+    }
+    {
+        std::string ae;
+        if (!basalt::kernels::gated_ablation_load_env(g.n_layers, g.n_embd, ae)) {
+            basalt::log::error("basalt generate", "%s", ae.c_str());
+            return 2;
         }
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {

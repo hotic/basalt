@@ -31,9 +31,10 @@ bool Session::attention(int l, int64_t pos0, int R, std::string& err, bool fuse_
         attn_ = at0 + (size_t) off * E;
         ok = attention_step(l, pos0 + off, nb, off / arows_, err, phases);
         if (ok && fuse_hc)
-            add_norm_hc_post(attn_raw_, nullptr, F(l, "post_attention_norm.weight"), g_.rms_eps,
-                             X_ + (size_t) off * 4 * E, coef_ + (size_t) off * bk::kHcCoef, bk::kHcCoef,
-                             nb, E, Xn_ + (size_t) off * 4 * E, stream_);
+            norm_ablate_hc_post(l, 0, attn_raw_, nullptr, nullptr, attn_, F(l, "post_attention_norm.weight"),
+                                X_ + (size_t) off * 4 * E, Xn_ + (size_t) off * 4 * E, nb,
+                                coef_ + (size_t) off * bk::kHcCoef,
+                                (big_.rows == 0 && sc_ && sc_->bga2_gate) ? (sc_->bga2_gate + off) : nullptr);
     }
     xn_ = xn0;
     attn_ = at0;

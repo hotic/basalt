@@ -15,6 +15,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "gemma4: the prompt runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
+    if (prefill::act_capture_enabled() && r.pos == 0)
+        prefill::act_capture_begin_prompt(r.total_tokens > 0 ? r.total_tokens : r.n_tokens, 0, g_.n_layers, g_.n_embd);
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     std::string err;
@@ -31,6 +33,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 PromptPath& p;
                 ~End() { p.end(); }
             } end{sh_->prompt};
+            sh_->prompt.set_bga2_gate(bga2_gate_ != 0);
             try {
                 sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
             } catch (const std::exception& e) {

@@ -429,6 +429,121 @@ void add_norm_hc_post(const float* a, const float* b, const float* w, float eps,
                    a, b, w, eps, x, coef, coef_stride, out);
 }
 
+__device__ __forceinline__ float block_sum_512(float v, float* red) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float tot = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) tot += red[i];
+    __syncthreads();
+    return tot;
+}
+
+template <int E>
+__global__ void __launch_bounds__(512)
+add_norm_ablate_hc_post_kernel(const float* __restrict__ a, const float* __restrict__ b, const float* __restrict__ w,
+                               float eps, const float* __restrict__ x, const float* __restrict__ coef, int coef_stride,
+                               const float4* __restrict__ params, const float* __restrict__ dir,
+                               const float* __restrict__ det, const int* __restrict__ state,
+                               const uint8_t* token_gate, int site, float* __restrict__ out) {
+    bk::pdl_launch_dependents();
+    bk::pdl_wait();
+    static_assert(E % 512 == 0, "each of the 512 threads takes whole values");
+    constexpr int kPer = E / 512, n4 = E / 4;
+    __shared__ float red[16];
+    __shared__ float sy[E];
+    const int t = blockIdx.x;
+    const float* ar = a + (size_t) t * E;
+    const float* br = b ? b + (size_t) t * E : nullptr;
+    float f[kPer];
+#pragma unroll
+    for (int j = 0; j < kPer; ++j)
+        f[j] = br ? ar[threadIdx.x + 512 * j] + br[threadIdx.x + 512 * j] : ar[threadIdx.x + 512 * j];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kPer; ++j) ss = fmaf(f[j], f[j], ss);
+    ss = block_sum_512(ss, red);
+    const float inv = rsqrtf(ss / (float) E + eps);
+
+    float y[kPer];
+#pragma unroll
+    for (int j = 0; j < kPer; ++j) y[j] = f[j] * inv * w[threadIdx.x + 512 * j];
+
+    const int st = *state;
+    const int n_axes = (st >> 8) & 0xff;
+    if ((st & 1) != 0 && n_axes > 0 && (token_gate == nullptr || token_gate[t] != 0)) {
+        const bool has_det = (st & 2) != 0 && det != nullptr;
+        const int base_idx = site * n_axes;
+        for (int ax = 0; ax < n_axes; ++ax) {
+            const int idx = base_idx + ax;
+            const float4 ap = params[idx];
+            if (ap.x == 0.0f) continue;
+            if (has_det) {
+                const float* da = det + (size_t) idx * E;
+                float dd = 0.0f;
+#pragma unroll
+                for (int j = 0; j < kPer; ++j) dd = fmaf(y[j], __ldg(da + threadIdx.x + 512 * j), dd);
+                const float tot_d = block_sum_512(dd, red);
+                if (!(tot_d > ap.w)) continue;
+            }
+            const float* ra = dir + (size_t) idx * E;
+            float rv[kPer];
+            float dr = 0.0f;
+#pragma unroll
+            for (int j = 0; j < kPer; ++j) {
+                const float r = __ldg(ra + threadIdx.x + 512 * j);
+                rv[j] = r;
+                dr = fmaf(y[j], r, dr);
+            }
+            const float tot_r = block_sum_512(dr, red);
+            const float coeff = ap.x * fmaxf(tot_r - ap.y, ap.z);
+            if (coeff != 0.0f) {
+#pragma unroll
+                for (int j = 0; j < kPer; ++j) y[j] = fmaf(-coeff, rv[j], y[j]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < kPer; ++j) sy[threadIdx.x + 512 * j] = y[j];
+    __syncthreads();
+
+    const float* cf = coef + (size_t) t * coef_stride;
+    const float* xr = x + (size_t) t * 4 * E;
+    float* orow = out + (size_t) t * 4 * E;
+    for (int i = threadIdx.x; i < n4; i += 512) {
+        const int c = 4 * i;
+        const float4 fv = make_float4(sy[c], sy[c + 1], sy[c + 2], sy[c + 3]);
+        float4 xs[4];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) xs[s] = reinterpret_cast<const float4*>(xr + (size_t) s * E)[i];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const float h0 = cf[8 + s * 4 + 0], h1 = cf[8 + s * 4 + 1], h2 = cf[8 + s * 4 + 2], h3 = cf[8 + s * 4 + 3];
+            const float hp = cf[4 + s];
+            const float4 r = make_float4(
+                h0 * xs[0].x + h1 * xs[1].x + h2 * xs[2].x + h3 * xs[3].x + hp * fv.x,
+                h0 * xs[0].y + h1 * xs[1].y + h2 * xs[2].y + h3 * xs[3].y + hp * fv.y,
+                h0 * xs[0].z + h1 * xs[1].z + h2 * xs[2].z + h3 * xs[3].z + hp * fv.z,
+                h0 * xs[0].w + h1 * xs[1].w + h2 * xs[2].w + h3 * xs[3].w + hp * fv.w);
+            reinterpret_cast<float4*>(orow + (size_t) s * E)[i] = r;
+        }
+    }
+}
+
+void add_norm_ablate_hc_post(const float* a, const float* b, const float* w, float eps, const float* x, const float* coef,
+                             int coef_stride, const void* params, const float* dir, const float* det, const int* state,
+                             const uint8_t* token_gate, int site, int n_tokens, int E, float* out, void* stream) {
+    if (E != 3072) throw std::invalid_argument("add_norm_ablate_hc_post: the model's width is 3072");
+    if (n_tokens <= 0) return;
+    bk::launch_pdl(add_norm_ablate_hc_post_kernel<3072>, dim3((unsigned) n_tokens), dim3(512), 0, (cudaStream_t) stream,
+                   a, b, w, eps, x, coef, coef_stride, static_cast<const float4*>(params), dir, det, state, token_gate,
+                   site, out);
+}
+
+
 // a sliding-window layer's row spans from the window's first position, read on the card (so a captured graph replays them for any
 // position): firsts, counts, fill and positions, `arows` apart
 __global__ void swa_meta_kernel(const int32_t* __restrict__ pos0, int R, int window, int arows, int32_t* __restrict__ meta) {

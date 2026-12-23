@@ -4,6 +4,9 @@
 
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/gated_ablation.hpp"
+#include "basalt/prefill/act_capture.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
@@ -53,11 +56,27 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     stage(w_, tokens, rows, pos0);
     const int64_t keys = keys_of(pos0 + rows - 1);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
+    struct BgaWinGuard {
+        bool active = false;
+        ~BgaWinGuard() { if (active) bk::gated_ablation_window_end(); }
+    } bga_guard;
+    if (bk::gated_ablation().loaded()) {
+        if (bk::gated_ablation().hot_reload) bk::gated_ablation_maybe_reload();
+        if (!bk::gated_ablation_window_begin()) {
+            err = "gated ablation hot-reload poisoned";
+            ex->end_window(0, stream_);
+            return false;
+        }
+        bga_guard.active = true;
+    }
     bool ok = true;
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
         if (embeds) {
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
+            body(w_, rows, head, keys, true, -1, vhead);
+        } else if (prefill::act_capture_enabled()) {
+            embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true, -1, vhead);
         } else {
             const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows, vhead);
@@ -425,13 +444,26 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             prompt_->mlp(up, down, rows, w.upd, stream_);
         }
     };
+    const bool cap_on = prefill::act_capture_enabled() && cap_prompt_n_ > 0;
+    const auto needs_beryl = [&](int64_t sub) -> bool {
+        return cap_on || bk::gated_ablation().covers(sub / 2, (int) (sub & 1));
+    };
+    const auto apply_beryl = [&](int64_t sub) {
+        const int64_t l = sub / 2;
+        const int h = (int) (sub & 1);
+        if (cap_on) prefill::act_capture_site(l, h, w.upd, nullptr, nullptr, cap_tok0_, rows, cap_prompt_n_, m_.bga_layers(), E, stream_);
+        if (bk::gated_ablation().covers(l, h))
+            bk::gated_ablation_bo(w.upd, l, h, rows, E, stream_);
+    };
     const auto& blocks = m_.blocks();
     const size_t first = only_block < 0 ? 0 : (size_t) only_block;
     const size_t end = only_block < 0 ? blocks.size() : first + 1;
     for (size_t bi = first; bi < end; ++bi) {
         const BlockWeights& b = blocks[bi];
+        int64_t sub_idx = m_.block_sublayer0(bi);
         if (b.b.kind == Kind::Mlp) {
             ffn(b, b.up, b.down);
+            apply_beryl(sub_idx++);
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
             continue;
         }
@@ -485,6 +517,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         }
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
+        apply_beryl(sub_idx++);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
         if (b.moe.layer < 0) continue;
         ffn(b, b.moe.sh_up, b.moe.sh_down);
@@ -493,7 +526,14 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             if (overlap) bk::pdl_state().plain = 1;   // the next residual reads both streams
             else finish();
         }
-        pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
+        if (needs_beryl(sub_idx)) {
+            bk::add_inplace(w.upd, w.routed, (int64_t) rows * E, stream_);
+            apply_beryl(sub_idx++);
+            pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
+        } else {
+            sub_idx++;
+            pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
+        }
     }
     if (only_block >= 0) {
         step({}, {}, 0);   // commit the pending residual before another chunk reuses the scratch

@@ -147,6 +147,8 @@ struct DecodeRequest {
     /// Optional: if non-null and the session verified a draft tree, written with the accepted draft count (0..n_tokens-1),
     /// and row_tokens[0..*tree_accepted] holds the accepted tokens followed by the bonus token.
     int* tree_accepted = nullptr;
+    /// Per-request BGA2 soft gate for this segment's rows (0 = 0-ULP bypass, 1 = active gated ablation).
+    uint8_t bga2_gate = 1;
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence). `w` and `h`
@@ -196,6 +198,9 @@ struct PrefillRequest : PrefillCallbacks {
 class ModelSession {
 public:
     virtual ~ModelSession() = default;
+    /// Configure this session's frozen per-request BGA2 gate (used for prefill chunks and solo windows).
+    /// Returns true if the model implements native per-token/per-session gating (no global GPU toggle needed).
+    virtual bool set_bga2_gate(bool) { return false; }
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute

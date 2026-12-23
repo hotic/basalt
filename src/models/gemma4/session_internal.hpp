@@ -18,6 +18,8 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/gated_ablation.hpp"
+#include "basalt/prefill/act_capture.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/router.hpp"
@@ -76,6 +78,7 @@ struct Shared {
     float* attn_scr = nullptr;
     float* blog = nullptr;                                                              // a batch's logits [R][V]
     int32_t* io = nullptr;                                                              // tokens [R], positions [R]
+    uint8_t* bga2_gate = nullptr;                                                       // per-row BGA2 gate [R]
     model::BatchShared batch;
     PromptPath prompt;
     std::unique_ptr<Shared> side;
@@ -146,6 +149,8 @@ public:
     model::Result set_low_memory(bool, int64_t&) override;
     model::Result copy_logits(int row, float* out) override;
     model::Result set_history(const int32_t* tokens, int64_t n) override;
+    void set_control_vector(bool on) override { bga2_gate_ = on ? 1 : 0; }
+    bool set_bga2_gate(bool on) override { bga2_gate_ = on ? 1 : 0; return true; }
 
     // ---- the assistant drafter: its drafts after an anchor read the model's state at the row before it (the tap of the
     // last window) and the caches of the model's last layer of each kind, all at the anchor's position.
@@ -190,7 +195,7 @@ private:
     // session_forward.cpp
     void* alloc(size_t bytes, bool& ok);
     static int64_t full_keys_of(int64_t last);
-    int64_t stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions);
+    int64_t stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions, const uint8_t* gates = nullptr);
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err);
     bool launch_window(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err);
     bool check(std::string& err);
@@ -227,6 +232,7 @@ private:
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;
     bool stale_ = false;
+    uint8_t bga2_gate_ = 1;
     core::HeadDraws draws_;                  // the request's bias and the requests on the last window's head rows
     int32_t* d_hist_ = nullptr;
     size_t d_hist_len_ = 0;

@@ -7,6 +7,7 @@
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "models/qwen4exp/cli/options.hpp"
 #include "context.hpp"
+#include "basalt/kernels/gated_ablation.hpp"
 #include "split_budget.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
@@ -172,6 +173,10 @@ int sessions(Context& context) {
         }
         // a control vector (the speed projection): its tables on this device too - the stage's layers apply it here
         if (!basalt::kernels::cvec_replicate(err)) {
+            basalt::log::error("basalt generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
+            return 1;
+        }
+        if (!basalt::kernels::gated_ablation_replicate(err)) {
             basalt::log::error("basalt generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
             return 1;
         }

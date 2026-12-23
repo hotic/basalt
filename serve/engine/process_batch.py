@@ -1,5 +1,6 @@
 """A batched run: several requests decoded together in the engine's slots."""
 from __future__ import annotations
+from serve.api.bga2 import REQUEST_KEY as BGA2_KEY
 
 import queue
 import time
@@ -45,6 +46,9 @@ class EngineBatch:
     def _generate_batched(self, ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
                           pin_session=False, stamps=None):
         keys = self.sampling_keys(sampling or {})
+        _raw_bga2 = (sampling or {}).get(BGA2_KEY)
+        bga2 = _raw_bga2 if (type(_raw_bga2) is int and _raw_bga2 in (0, 1)) else None
+        owner = (session, bga2) if (session is not None and bga2 is not None) else session
         if isinstance(ids, PromptText) and ids.clip:
             keys += " clip=1"
         out: list[int] = []
@@ -66,7 +70,7 @@ class EngineBatch:
                 meet, epoch, turns = [], [], set()
             if match and (not meet or epoch != self.slot_epoch):
                 snap = list(self.slot_epoch)
-                meet, turns = self._meet(handle, self.gen)
+                meet, turns = self._meet(handle, self.gen) if bga2 is None else self._meet(handle, self.gen, bga2)
                 epoch = snap
 
         def gen_keys() -> str:      # a run that continues after tokens were generated tells the grammar where the prompt ends
@@ -144,14 +148,14 @@ class EngineBatch:
                         and not self.info.get("continuous")
                     if alone and left > 1 and any_slot:
                         solo_meets = meets()
-                        solo_slot = self.pick_slot(solo_meets, size(), session, pin_session, turns,
+                        solo_slot = self.pick_slot(solo_meets, size(), owner, pin_session, turns,
                                                    self.slot_hint(stamps))
                         if solo_slot is None:
                             alone = False
                         else:
-                            self.note_slot_choice(solo_slot, solo_meets, size(), session, turns)
+                            self.note_slot_choice(solo_slot, solo_meets, size(), owner, turns)
                             self.slot_busy[solo_slot] = True
-                            self.claim_slot(solo_slot, session)
+                            self.claim_slot(solo_slot, owner)
                             reserved, reserved_gen = solo_slot, self.gen
                 if alone and left > 1:
                     if solo_slot is not None:
@@ -187,11 +191,11 @@ class EngineBatch:
                                 if solo_slot is None:
                                     with self.slot_cv:      # slot the partial read will wait in
                                         yield_meets = meets()
-                                        reserved = self.pick_slot(yield_meets, size(), session, pin_session, turns)
+                                        reserved = self.pick_slot(yield_meets, size(), owner, pin_session, turns)
                                         if reserved is not None:
-                                            self.note_slot_choice(reserved, yield_meets, size(), session, turns)
+                                            self.note_slot_choice(reserved, yield_meets, size(), owner, turns)
                                             self.slot_busy[reserved] = True
-                                            self.claim_slot(reserved, session)
+                                            self.claim_slot(reserved, owner)
                                             reserved_gen = self.gen
                                 if reserved is not None:    # (a solo run in a slot parks its read in that slot)
                                     self._send(f"BYIELD {reserved}")
@@ -248,15 +252,15 @@ class EngineBatch:
                                         self.admission.leave(ticket)
                                         ticket = None
                                     cur_meets = meets()
-                                    slot = self.pick_slot(cur_meets, size(), session, pin_session, turns,
+                                    slot = self.pick_slot(cur_meets, size(), owner, pin_session, turns,
                                                           self.slot_hint(stamps))
                                     if ticket is not None and slot is not None:
                                         busy_sessions = {self.slot_owner[b] for b in self.slot_order
                                                          if self.slot_busy[b] and b in self.slot_owner}
                                         if self.admission.may_go(ticket, busy_sessions):
-                                            self.note_slot_choice(slot, cur_meets, size(), session, turns)
+                                            self.note_slot_choice(slot, cur_meets, size(), owner, turns)
                                             self.slot_busy[slot] = True
-                                            self.claim_slot(slot, session)
+                                            self.claim_slot(slot, owner)
                                             slot_gen = self.gen
                                             self.admission.leave(ticket)
                                             ticket = None

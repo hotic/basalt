@@ -2,6 +2,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../serve/admission.hpp"   // kSplitMinChunk
 #include "context.hpp"
+#include "basalt/kernels/gated_ablation.hpp"
 
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/cuda_cc.hpp"
@@ -54,6 +55,10 @@ int split_plan(Context& context) {
                 basalt::log::warn("basalt generate", "prompt split: off (CUDA%d's control vector: %s)", st->dev, err.c_str());
                 err.clear();
                 off = "the control vector's tables on a tier card";
+            } else if (!basalt::kernels::gated_ablation_replicate(err)) {
+                basalt::log::warn("basalt generate", "prompt split: off (CUDA%d's gated ablation: %s)", st->dev, err.c_str());
+                err.clear();
+                off = "the gated ablation's tables on a tier card";
             }
             if (off == nullptr) pstages.push_back(std::move(st));
         }

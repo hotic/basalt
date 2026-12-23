@@ -8,6 +8,7 @@ namespace basalt::kernels::cpu {
 bool ExpertPool::split_by_groups(const std::vector<std::vector<int>>& groups) {
     const int G = (int) groups.size();
     if (G < 2 || G > kMaxGroups || n_ < G) return false;
+    if (physical_pinned_ && n_groups_ == G) return true;
     int max_cpu = 0;
     for (const auto& g : groups) {
         if (g.empty()) return false;
@@ -29,6 +30,7 @@ bool ExpertPool::split_by_groups(const std::vector<std::vector<int>>& groups) {
     cpu_group_ = std::move(cg);
     worker_group_ = std::move(wg);
     n_groups_ = G;
+    physical_pinned_ = false;
     return true;
 }
 

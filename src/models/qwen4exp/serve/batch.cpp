@@ -299,6 +299,15 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
     w.n = n;
     w.R = R;
     w.w0 = Clock::now();
+    {
+        uint8_t gates[MR];
+        int gr = 0;
+        for (int i = 0; i < n; ++i) {
+            std::memset(gates + gr, reqs[i].bga2_gate ? 1 : 0, (size_t) reqs[i].n_tokens);
+            gr += reqs[i].n_tokens;
+        }
+        ch.v0->set_bga2_gates(gates, R);
+    }
     if (!ch.v0->run_slot_segs_one(slots, lens, n, tok, pos, win_pool_fn, w.chain != 0 ? (void*) &split_drive_b : win_pool_user, ch.out, e)) {
         if ((!w.piped || !ch.v0->zero_doorbell()) && drive.d.failed && drive.d.fail) e = drive.d.fail;
         return false;

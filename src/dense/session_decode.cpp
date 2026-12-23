@@ -5,6 +5,7 @@
 namespace basalt::dense {
 
 Result Session::decode_window(const model::DecodeRequest& r) {
+    for (SessionState* p = &st_; p != nullptr; p = p->peer.get()) p->bga2_gate = r.bga2_gate;
     if (r.n_tokens < 1 || r.n_tokens > kWindow) return fail(m_.o.arch + ": a decode window of " + std::to_string(r.n_tokens) + " rows");
     if (r.pos + r.n_tokens > m_.o.max_context) return fail(m_.o.arch + ": the window passes the context");
     if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
@@ -209,7 +210,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 BatchSeg Session::seg_of(const model::BatchView& v, int i) {
     Session& se = *static_cast<Session*>(v.ss[i]);
     return {&se.st_, v.w.segs[(size_t) i].rows, v.w.segs[(size_t) i].pos0,
-            se.batch_use_tree_ ? se.st_.dtree : nullptr};
+            se.batch_use_tree_ ? se.st_.dtree : nullptr, v.reqs[i].bga2_gate};
 }
 
 // every row's token and rope position (its session's offset), the drafter's window tokens

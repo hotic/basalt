@@ -119,6 +119,9 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/dequant_bf16.cu
                         src/kernels/cuda/wait_abort.cu
                         src/kernels/cuda/iq_kernels.cu
+                        src/kernels/cuda/gated_ablation.cu
+                        src/kernels/cuda/gated_ablation_fp32.cu
+                        src/kernels/cuda/gated_ablation_bf16.cu
                         src/kernels/cuda/gdn_window.cu
                         src/kernels/cuda/gdn_commit.cu
                         src/kernels/cuda/gdn_prompt.cu
@@ -391,4 +394,11 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME kv_arena_test COMMAND kv_arena_test)
   set_tests_properties(kv_arena_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   endif()
+endif()
+
+if(BUILD_TESTING)
+  add_executable(gated_ablation_parity tests/kernels/gated_ablation_parity.cpp)
+  target_include_directories(gated_ablation_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(gated_ablation_parity PRIVATE kernels core ${_gpu_runtime_target})
+  basalt_gpu_test(NAME gated_ablation_parity COMMAND gated_ablation_parity)
 endif()

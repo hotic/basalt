@@ -50,6 +50,8 @@ public:
     /// One picture: its `rows` (at most kChunk) embedding rows (host [rows][n_embd]) at positions pos0.., as chunk() reads
     /// tokens but the rows as they are and the window layers' attention both ways among them.
     void picture(const float* emb, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st);
+    void set_bga2_gate(bool on) { bga2_on_ = on; }
+    void set_cap_prompt(int64_t total_n) { cap_prompt_n_ = total_n; }
 
 private:
     // positions pos0.. (and the tokens, when given) to the card
@@ -102,6 +104,8 @@ private:
     cudaStream_t beside_ = nullptr;
     cudaStream_t moe_ = nullptr;
     cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr;
+    bool bga2_on_ = true;
+    int64_t cap_prompt_n_ = 0;
 };
 
 }  // namespace basalt::models::gemma4

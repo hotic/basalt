@@ -16,6 +16,7 @@
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/kernels/gated_ablation.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
@@ -292,6 +293,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     if (v_.tp_sync_ != nullptr) {
         PdlScope ptp(pdl);
         tp_allreduce_f32(v_.bo_, v_.bo_, n * (int) N, *v_.tp_sync_, cs);
+    }
+    if (gated_ablation().covers(l, 0)) {
+        try { gated_ablation_bo(v_.bo_, l, 0, n, N, cs, v_.bga2_gate_); }
+        catch (const std::exception& e) { err = "verify layer " + std::to_string(l) + " attn gated ablation: " + e.what(); return false; }
     }
     if (ple_side && l == 0 && !ple_fork()) return false;   // after layer 0's middle: no mid chain before layer 1's join
     stamp(l, 16);

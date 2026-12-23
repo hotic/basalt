@@ -144,7 +144,8 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     for (int i = 0; i < n_; ++i) {
         threads_.emplace_back([this, i] { worker(i); });
     }
-    if (!topo_.is_hybrid && n_ > 1) {
+    init_dual_ccd_x3d();
+    if (!physical_pinned_ && !topo_.is_hybrid && n_ > 1) {
         std::vector<int> allowed = topo_.worker_cores;
         if (topo_.host_core >= 0) allowed.push_back(topo_.host_core);
         const int hcpu = basalt::platform::current_cpu();
@@ -349,10 +350,91 @@ int ExpertPool::claim_from(std::atomic<uint64_t>& head, uint32_t epoch, uint32_t
     }
 }
 
-int ExpertPool::part_row_tail(int part, int parts, int rows, int tail) {
+void ExpertPool::init_dual_ccd_x3d() {
+    if (topo_.is_hybrid) return;
+    const char* pin_env = std::getenv("BASALT_CPU_PIN");
+    if (pin_env && pin_env[0] == '0') return;
+    const auto l3 = basalt::platform::cpu_l3_groups(/*respect_affinity=*/true);
+    if (l3.size() != 2 || l3[0].empty() || l3[0].size() != l3[1].size() || n_ < 2) return;
+    int max_cpu = 0;
+    for (const auto& g : l3)
+        for (int c : g) max_cpu = (std::max)(max_cpu, c);
+    std::vector<int> cg((size_t) max_cpu + 1, -1);
+    for (int g = 0; g < 2; ++g)
+        for (int c : l3[(size_t) g]) cg[(size_t) c] = g;
+    std::vector<int> phys[2];
+    for (int c : topo_.worker_cores) {
+        if (c >= 0 && c < (int) cg.size() && cg[(size_t) c] >= 0) phys[cg[(size_t) c]].push_back(c);
+    }
+    if (phys[0].empty() || phys[1].empty()) return;
+    const int hcore = topo_.host_core >= 0 ? topo_.host_core : l3[0][0];
+    wait_parked("before dual-CCD X3D physical core pinning");
+    std::vector<int> wg((size_t) n_, 0);
+    size_t idx[2] = {0, 0};
+    const int h_ccd = (hcore >= 0 && hcore < (int) cg.size() && cg[(size_t) hcore] >= 0) ? cg[(size_t) hcore] : 0;
+    const int other = 1 - h_ccd;
+    for (int i = 0; i < n_; ++i) {
+        int g = (i % 2 == 0) ? other : h_ccd;
+        if (idx[g] >= phys[g].size() && idx[1 - g] < phys[1 - g].size()) g = 1 - g;
+        wg[(size_t) i] = g;
+        bool ok = false;
+        if (idx[g] < phys[g].size()) {
+            const int core = phys[g][idx[g]++];
+            ok = basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], {core});
+        } else {
+            ok = basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], l3[(size_t) g]);
+        }
+        if (!ok) return;
+    }
+    cpu_group_ = std::move(cg);
+    worker_group_ = std::move(wg);
+    n_groups_ = 2;
+    host_core_ = hcore;
+    physical_pinned_ = true;
+    basalt::log::info("basalt cpu", "dual-CCD X3D pinning active: host=cpu%d, %d workers pinned 1:1 across 2 L3 domains (%zu+%zu phys cores)",
+                      host_core_, n_, phys[0].size(), phys[1].size());
+}
+
+void ExpertPool::pin_host_once() {
+    if (host_core_ < 0 || host_pinned_.load(std::memory_order_relaxed)) return;
+    if (!host_pinned_.exchange(true, std::memory_order_acq_rel)) {
+        basalt::platform::pin_current_thread(host_core_);
+    }
+}
+
+int ExpertPool::ccd_worker_rank(int id, int active, int& ccd_workers) const {
+    const int my = ccd_of_worker(id);
+    int rank = 0, total = 0;
+    const int lim = (std::min)(active, n_);
+    for (int i = 0; i < lim; ++i) {
+        if (ccd_of_worker(i) == my) {
+            if (i == id) rank = total;
+            ++total;
+        }
+    }
+    ccd_workers = total;
+    return rank;
+}
+
+int ExpertPool::ccd_worker_count(int ccd, int active) const {
+    int total = 0;
+    const int lim = (std::min)(active, n_);
+    for (int i = 0; i < lim; ++i)
+        if (ccd_of_worker(i) == ccd) ++total;
+    return total;
+}
+
+int ExpertPool::part_row_tail(int part, int parts, int rows, int tail, bool align16) {
+    if (part <= 0) return 0;
+    if (part >= parts) return rows;
     const int small = (std::min)(tail, parts / 2), big = parts - small;
     const int64_t units = 4 * (int64_t) (std::min)(part, big) + (std::max)(0, part - big);
-    return (int) ((int64_t) rows * units / (4 * (int64_t) big + small));
+    const int raw = (int) ((int64_t) rows * units / (4 * (int64_t) big + small));
+    if (align16 && rows >= 32) {
+        const int al = (raw + 8) & ~15;
+        if (al > 0 && al < rows) return al;
+    }
+    return raw;
 }
 
 void ExpertPool::drain_groups(int id, uint32_t epoch) {
@@ -390,8 +472,8 @@ void ExpertPool::run_group_task(int g, int i, uint32_t epoch) {
     int lo = 0, hi = 0;
     group_rows(g, G, (int) nfmt_->n_embd, lo, hi);
     const int gran = nfmt_->down_sectors ? fused_d_gran_ : 1;
-    const int r0 = lo + gran * part_row_tail(part, pd, (hi - lo) / gran, group_tail_);
-    const int r1 = lo + gran * part_row_tail(part + 1, pd, (hi - lo) / gran, group_tail_);
+    const int r0 = lo + gran * part_row_tail(part, pd, (hi - lo) / gran, group_tail_, gran == 1);
+    const int r1 = lo + gran * part_row_tail(part + 1, pd, (hi - lo) / gran, group_tail_, gran == 1);
     const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
     if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0)
         help_until_ready(e, epoch, mjobs_[e].blob + jf.down_off + (size_t) r0 * jf.d_row, (size_t) (r1 - r0) * jf.d_row);
@@ -571,6 +653,10 @@ bool ExpertPool::idle_finish(const void* ctx) {
     return ours;
 }
 
+void ExpertPool::idle_signal_stop() {
+    if (idle_live_) idle_halt_.store(true, std::memory_order_release);
+}
+
 void ExpertPool::idle_stop() {
     if (!idle_live_) return;
     idle_halt_.store(true, std::memory_order_release);
@@ -701,6 +787,7 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
 
 bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
     if (n <= 0) return false;
+    pin_host_once();
     // One driver at a time (a pool shared by the split's two tiers): the gate is ours until finish. A layer that runs
     // whole in start ends the batch there, and with it the hold. pend_tasks_ is only written under the gate so a
     // waiting driver never clears an active batch's count before acquiring.
@@ -775,6 +862,7 @@ void ExpertPool::finish_split_multi_native() {
 }
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, bool decode) {
+    pin_host_once();
     core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
     batch_gate_.acquire();   // one batch at a time, whoever drives the pool
     const auto t0 = std::chrono::steady_clock::now();

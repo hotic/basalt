@@ -8,6 +8,8 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
+#include "basalt/kernels/gated_ablation.hpp"
+#include "basalt/prefill/act_capture.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/fp8_gemm.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
@@ -300,7 +302,16 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         attn_prompt(a, rows, st);
         fp8::quantize(q_, rows, qd, qd, act_, st);
         fp8::gemm(w.o.w, E, qd, w.o.scale, act_, rows, tmp_, E, fp8::Epilogue::Store, st);
-        add_norm(x_, tmp_, w.post_attn, eps, rows, E, st);
+        const bool cap = cap_prompt_n_ > 0 && prefill::act_capture_enabled();
+        const bool bga0 = bga2_on_ && bk::gated_ablation().covers(l, 0);
+        if (cap || bga0) {
+            post_norm_inplace(tmp_, w.post_attn, eps, rows, E, st);
+            if (cap) prefill::act_capture_site(l, 0, tmp_, nullptr, x_, pos0, rows, cap_prompt_n_, g.n_layers, E, st);
+            if (bga0) bk::gated_ablation_bo(tmp_, l, 0, rows, E, st);
+            add_residual_norm(x_, tmp_, nullptr, nullptr, eps, nullptr, nullptr, rows, E, st);
+        } else {
+            add_norm(x_, tmp_, w.post_attn, eps, rows, E, st);
+        }
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.scalar = w.scalar, fe.eps = eps;
         if (g.moe()) {   // fork routed MoE onto moe_ while st runs the dense MLP concurrently
@@ -369,7 +380,16 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
             fp8::gemm(w.down.w, E, F, w.down.scale, act_, rows, mlp_, E, fp8::Epilogue::Store, st);
         }
         if (g.moe()) cudaStreamWaitEvent(st, join_ev_, 0);
-        ffn_end(fe, rows, E, st);
+        const bool bga1 = bga2_on_ && bk::gated_ablation().covers(l, 1);
+        if (cap || bga1) {
+            fe.bo_out = mlp_;
+            ffn_end(fe, rows, E, st);
+            if (cap) prefill::act_capture_site(l, 1, mlp_, nullptr, x_, pos0, rows, cap_prompt_n_, g.n_layers, E, st);
+            if (bga1) bk::gated_ablation_bo(mlp_, l, 1, rows, E, st);
+            add_residual_norm(x_, mlp_, w.scalar, nullptr, eps, nullptr, nullptr, rows, E, st);
+        } else {
+            ffn_end(fe, rows, E, st);
+        }
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == g.n_layers)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }
 }

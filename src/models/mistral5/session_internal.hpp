@@ -13,6 +13,7 @@
 #include "basalt/core/head_draws.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/kernels/window_segs.hpp"
+#include "basalt/kernels/gated_ablation.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -176,6 +177,8 @@ public:
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
     model::Result copy_logits(int row, float* out) override;
     model::Result set_history(const int32_t* tokens, int64_t n) override;
+    void set_control_vector(bool on) override { kernels::gated_ablation_set_enabled(on); }
+    bool set_bga2_gate(bool on) override { kernels::gated_ablation_set_enabled(on); return true; }
     model::Result set_low_memory(bool low, int64_t& expert_slots) override;
     std::string info_words() const override;
     ExpertCounts expert_counts() const override;
@@ -458,6 +461,8 @@ private:
     kernels::SamplerParams sampling_;
     int head_rows_ = 0;
     int64_t lookups_ = 0;
+    int64_t cap_prompt_n_ = 0;
+    int64_t cap_tok0_ = 0;
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
     bool any_head_ = false;

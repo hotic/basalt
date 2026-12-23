@@ -13,7 +13,7 @@ int batch_max_n_bucket(int max_n) {
     return 16;
 }
 
-void batch_gdn(Model& m, const Layer& L, int gi, size_t gdn_floats, int S, int rows, int max_n, cudaStream_t s) {
+void batch_gdn(Model& m, const Layer& L, int il, int gi, size_t gdn_floats, int S, int rows, int max_n, cudaStream_t s) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd, C = g.conv_channels();
@@ -44,7 +44,7 @@ void batch_gdn(Model& m, const Layer& L, int gi, size_t gdn_floats, int S, int r
         kernels::dec_gdn_rec_seg_split(a, b.btab->first, (size_t) gi * gdn_floats, S, max_n, rows, s,
                                        b.btab->sdst, (size_t) gi * m.rows * C, (size_t) gi * m.rows * g.gdn_v_heads, b.gab);
     }
-    prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), rows, s), b.x, rows, s);
+    win_sublayer_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), rows, s), b.x, il, 0, rows, s);
 }
 
 }  // namespace
@@ -92,9 +92,9 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
         // the block drafter's features packed in b.dacc until Session::batch_take copies each session's rows
         window_layers(m, rows, b.dacc, [&](int il) {
             const Layer& L = w.layers[(size_t) il];
-            if (L.kind == Mixer::Gdn) batch_gdn(m, L, m.gdn_index[(size_t) il], gdn_floats, S, rows, max_n, s);
-            else batch_attn(m, L, m.attn_index[(size_t) il], rows, total_tiles, ntl, s);
-            win_ffn(m, L, rows, s);
+            if (L.kind == Mixer::Gdn) batch_gdn(m, L, il, m.gdn_index[(size_t) il], gdn_floats, S, rows, max_n, s);
+            else batch_attn(m, L, il, m.attn_index[(size_t) il], rows, total_tiles, ntl, s);
+            win_ffn(m, L, il, rows, s);
         }, s);
         if (m.lb > 0) return;   // the second card of a split has no head
         bool need_xn = !on_wg(w.head.type);
@@ -141,6 +141,15 @@ void stage_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, c
         cudaMemcpyAsync(b.attn_kv, host_kv.data(), host_kv.size() * sizeof(kernels::AttnSegKv), cudaMemcpyHostToDevice, s);
     if (tokens) cudaMemcpyAsync(b.tok, tokens, (size_t) rows * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     cudaMemcpyAsync(b.pos, pos3, (size_t) rows * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    if (kernels::gated_ablation().loaded() && b.bga2_gate != nullptr) {
+        std::vector<uint8_t> gbuf((size_t) rows);
+        int off = 0;
+        for (int k = 0; k < S; ++k) {
+            std::memset(gbuf.data() + off, segs[k].bga2_gate, (size_t) segs[k].T);
+            off += segs[k].T;
+        }
+        cudaMemcpyAsync(b.bga2_gate, gbuf.data(), (size_t) rows, cudaMemcpyHostToDevice, s);
+    }
 }
 
 namespace {
@@ -178,7 +187,7 @@ bool forward_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens,
         lower_flags(*m.hand);
         if (m.split_model->hand != nullptr && m.split_model->hand != m.hand) lower_flags(*m.split_model->hand);
         std::vector<BatchSeg> ps((size_t) S);
-        for (int k = 0; k < S; ++k) ps[(size_t) k] = {segs[k].st->peer.get(), segs[k].T, segs[k].pos};
+        for (int k = 0; k < S; ++k) ps[(size_t) k] = {segs[k].st->peer.get(), segs[k].T, segs[k].pos, segs[k].tree, segs[k].bga2_gate};
         const core::OnDevice on(m.split_dev);
         if (!forward_batch(*m.split_model, ps.data(), S, nullptr, pos3, err)) return false;
     }

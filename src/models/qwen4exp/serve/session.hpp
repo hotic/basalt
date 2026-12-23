@@ -132,6 +132,8 @@ public:
     std::string info_words() const override;
 
     /// A new request in the slot: its drafter's length rule and draft share start over.
+    bool set_bga2_gate(bool on) override { bga2_gate_ = on ? 1 : 0; return true; }
+    uint8_t bga2_gate() const { return bga2_gate_; }
     void reset();
 
 protected:
@@ -206,6 +208,7 @@ private:
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
     float batch_scale_ = 1.0f;   ///< the factor on the slot's draft threshold in its last batch round
     int64_t prior_rounds_ = 0;   ///< adaptive rankings before this slot started decoding
+    uint8_t bga2_gate_ = 1;
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)
 };
 

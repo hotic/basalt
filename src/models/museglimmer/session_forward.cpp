@@ -5,6 +5,7 @@
 #include "basalt/core/device_take.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/prefill/act_capture.hpp"
 
 namespace basalt::models::museglimmer {
 
@@ -19,7 +20,7 @@ int64_t Session::full_keys_of(int64_t last) {
 
 // A call's tokens and positions to the card (pos0.., or every row's own in `positions`); returns the global layers'
 // launch bound.
-int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions) {
+int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions, const uint8_t* gates) {
     const int slot = (int) (stage_n_++ % kStage);
     core::window_sync::host_sync(stage_ev_[slot]);
     const int R = x_->R;
@@ -31,6 +32,15 @@ int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int3
         last = std::max<int64_t>(last, io[R + i]);
     }
     cudaMemcpyAsync(x_->io, io, (size_t) 2 * R * 4, cudaMemcpyHostToDevice, stream_);
+    if (bk::gated_ablation().loaded() && x_->bga2_gate != nullptr) {
+        uint8_t* gh = bga2_gate_h_[slot];
+        if (gates != nullptr) {
+            std::memcpy(gh, gates, (size_t) rows);
+        } else {
+            std::memset(gh, bga2_gate_, (size_t) rows);
+        }
+        cudaMemcpyAsync(x_->bga2_gate, gh, (size_t) rows, cudaMemcpyHostToDevice, stream_);
+    }
     cudaEventRecord(stage_ev_[slot], stream_);
     staged_h_ = io;
     return full_keys_of(last);
@@ -43,6 +53,10 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
     const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
     if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err) && check(err);
+    if (cap_prompt_n_ > 0 && prefill::act_capture_enabled()) {
+        body(rows, head, keys, logits_, tree);
+        return check(err);
+    }
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
     if (direct_.insert(key).second) {   // a shape's first window runs direct
@@ -194,7 +208,25 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
         // the post-attention norm and residual, then the MLP's input
-        add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
+        const bool on_main = m_.card_of(l) == 0;
+        const bool cap = on_main && cap_prompt_n_ > 0 && prefill::act_capture_enabled();
+        const auto& ga = bk::gated_ablation();
+        const bool fused_ok = !cap && ga.axis_modes == 0 && !ga.has_agg_gates && ga.stage_masks == bk::kBgaStageMasksAll &&
+                              ga.n_axes <= 4;
+        const bool bga0 = on_main && ga.covers(l, 0);
+        if (bga0 && fused_ok) {
+            const auto dt = bk::gated_ablation_device_tables();
+            const FusedBga fb{dt.params, dt.dir, dt.det, dt.state, x.bga2_gate, 2 * l};
+            add_norm_pack_bga_fused(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, fb, rows, E, st);
+        } else if (cap || bga0) {
+            post_norm_copy(x.tmp, w.post_attn, g_.post_eps, x.qg, rows, E, false, st);
+            if (cap) prefill::act_capture_site(l, 0, x.qg, nullptr, x.x, cap_pos0_, rows, cap_prompt_n_, g_.n_layers, E, st);
+            if (bga0) bk::gated_ablation_bo(x.qg, l, 0, rows, E, st, x.bga2_gate);
+            add_norm_bga(x.x, x.tmp, x.qg, w.post_attn, g_.post_eps, nullptr, g_.rms_eps, nullptr, nullptr, rows, E, false, st);
+            wg::norm_pack(x.x, w.ffn_norm, g_.rms_eps, E, rows, x.act, nullptr, st);
+        } else {
+            add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
+        }
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
         if (m_.pack().mx8) {
             mx8_mlp(x, w, rows, st);
@@ -218,14 +250,37 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
             else product(x, w.down, x.mlp, E, rows, x.act_h, st);
         }
-        FfnEnd fe;
-        fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
-        if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
-            fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+        const bool bga1 = on_main && ga.covers(l, 1);
+        if (bga1 && fused_ok) {
+            FfnEnd fe;
+            fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
+            if (l + 1 < g_.n_layers) {
+                fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+            } else {
+                fe.next_w = m_.output_norm(), fe.xn = x.xn;
+            }
+            const auto dt = bk::gated_ablation_device_tables();
+            const FusedBga fb{dt.params, dt.dir, dt.det, dt.state, x.bga2_gate, 2 * l + 1};
+            ffn_end_bga_fused(fe, fb, rows, E, st);
+        } else if (cap || bga1) {
+            post_norm_copy(x.mlp, w.post_ffw, g_.post_eps, x.qg, rows, E, true, st);
+            if (cap) prefill::act_capture_site(l, 1, x.qg, nullptr, x.x, cap_pos0_, rows, cap_prompt_n_, g_.n_layers, E, st);
+            if (bga1) bk::gated_ablation_bo(x.qg, l, 1, rows, E, st, x.bga2_gate);
+            if (l + 1 < g_.n_layers) {
+                add_norm_bga(x.x, x.mlp, x.qg, w.post_ffw, g_.post_eps, m_.layer(l + 1).attn_norm, g_.rms_eps, x.act, nullptr, rows, E, true, st);
+            } else {
+                add_norm_bga(x.x, x.mlp, x.qg, w.post_ffw, g_.post_eps, m_.output_norm(), g_.rms_eps, nullptr, x.xn, rows, E, true, st);
+            }
         } else {
-            fe.next_w = m_.output_norm(), fe.xn = x.xn;
+            FfnEnd fe;
+            fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
+            if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
+                fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+            } else {
+                fe.next_w = m_.output_norm(), fe.xn = x.xn;
+            }
+            ffn_end(fe, rows, E, st);
         }
-        ffn_end(fe, rows, E, st);
         for (int j = 0; j < kTaps; ++j) {
             if (kTapLayers[j] != l) continue;
             if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);

@@ -19,6 +19,7 @@
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/gated_ablation.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "basalt/log.hpp"
@@ -505,6 +506,16 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         basalt::log::info("basalt mistral5", "image encoder: %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of the card "
                           "while it is read", (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB);
     }
+
+    block_sub0_.clear();
+    int64_t sublayers = 0;
+    for (const BlockWeights& bw : blocks_[0]) {
+        block_sub0_.push_back(sublayers);
+        sublayers += 1;
+        if (bw.b.kind != Kind::Mlp && bw.moe.layer >= 0) sublayers += 1;
+    }
+    bga_layers_ = (sublayers + 1) / 2;
+    if (!kernels::gated_ablation_load_env(bga_layers_, E, err)) return fail(err);
 
     // the context: what the weights leave, less the card's spare
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;

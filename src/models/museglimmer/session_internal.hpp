@@ -16,6 +16,7 @@
 #include "basalt/core/head_draws.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
+#include "basalt/kernels/gated_ablation.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -71,6 +72,7 @@ struct Shared {
     float* hraw = nullptr;                                               // raw head rows, reused by the drafter
     float* blog = nullptr;                                               // a batch's logits [R][V]
     int32_t* io = nullptr;                                               // tokens [R], positions [R]
+    uint8_t* bga2_gate = nullptr;                                        // per-row BGA2 gate [R]
     int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
     model::BatchShared batch;
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
@@ -152,6 +154,8 @@ public:
     model::Result set_low_memory(bool, int64_t&) override;
     model::Result copy_logits(int row, float* out) override;
     model::Result set_history(const int32_t* tokens, int64_t n) override;
+    void set_control_vector(bool on) override { bga2_gate_ = on ? 1 : 0; }
+    bool set_bga2_gate(bool on) override { bga2_gate_ = on ? 1 : 0; return true; }
     int max_verify_window() const override { return kRows; }
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
@@ -217,7 +221,7 @@ private:
     // session_forward.cpp
     void* alloc(size_t bytes, bool& ok);
     static int64_t full_keys_of(int64_t last);
-    int64_t stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions);
+    int64_t stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions, const uint8_t* gates = nullptr);
     /// `tree`: the rows' key tables staged in tree_h_ (a tree window's rows; positions then each row's own)
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions = nullptr,
                  bool tree = false);
@@ -281,6 +285,10 @@ private:
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;
     bool stale_ = false;
+    uint8_t bga2_gate_ = 1;
+    uint8_t bga2_gate_h_[kStage][kBatchRows] = {};
+    int64_t cap_prompt_n_ = 0;
+    int64_t cap_pos0_ = 0;
     core::HeadDraws draws_;                  // the request's bias and the requests on the last window's head rows
     int32_t* d_hist_ = nullptr;
     size_t d_hist_len_ = 0;

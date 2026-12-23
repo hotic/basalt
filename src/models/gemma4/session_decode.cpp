@@ -52,7 +52,13 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) {
     if (TierExperts* ex = m_.experts(); ex && !ex->begin_window(v.stream, err)) return false;
-    key.push_back((uint64_t) stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data()));
+    std::vector<uint8_t> gates((size_t) v.w.rows, 1);
+    for (int i = 0, off = 0; i < v.n; ++i) {
+        const uint8_t g = v.reqs[i].bga2_gate ? 1 : 0;
+        for (int t = 0; t < v.reqs[i].n_tokens; ++t) gates[(size_t) (off + t)] = g;
+        off += v.reqs[i].n_tokens;
+    }
+    key.push_back((uint64_t) stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data(), gates.data()));
     return true;
 }
 

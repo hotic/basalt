@@ -2,6 +2,8 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/kernels/gated_ablation.hpp"
+#include "basalt/prefill/act_capture.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "models/mistral5/experts.hpp"
@@ -51,8 +53,22 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 embed_streams(m_.embedding(), w.io, n_of(s), E, w.streams, stream_);
             }
         }
+        struct BgaChunkGuard {
+            bool active = false;
+            ~BgaChunkGuard() { if (active) kernels::gated_ablation_window_end(); }
+        } bga_guard;
+        if (kernels::gated_ablation().loaded()) {
+            if (!kernels::gated_ablation_window_begin()) {
+                err = "gated ablation hot-reload poisoned";
+                return false;
+            }
+            bga_guard.active = true;
+        }
         prompt_->start(stream_);
-        if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false);
+        if (S == 1) {
+            cap_tok0_ = pos0;
+            body(w, rows, 0, keys_of(pos0 + rows - 1), false);
+        }
         bool stopped = false;
         for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi) {
             // The host runs well ahead of the card, so a stop is looked for every few blocks after the card has caught up
@@ -68,6 +84,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             for (int s = 0; s < S; ++s) {
                 prompt_->use(s);
                 prompt_->hold(s + 1 < S);
+                cap_tok0_ = at(s);
                 body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi);
             }
         }
@@ -152,6 +169,18 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     stop_ = r.stop ? &r.stop : nullptr;
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
+    if (kernels::gated_ablation().hot_reload) kernels::gated_ablation_maybe_reload();
+    const bool capturing = prefill::act_capture_enabled();
+    if (capturing) {
+        const int64_t total_n = r.total_tokens > 0 ? (r.pos + r.total_tokens) : (r.pos + r.n_tokens);
+        if (r.pos == 0) prefill::act_capture_begin_prompt(total_n, 0, m_.bga_layers(), g_.n_embd);
+        cap_prompt_n_ = total_n;
+    }
+    struct CapGuard {
+        int64_t& n;
+        int64_t& t0;
+        ~CapGuard() { n = 0; t0 = 0; }
+    } cap_guard{cap_prompt_n_, cap_tok0_};
     m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_);   // the prompt's tokens the draft vocabulary lacks
     int done = 0;
     bool windows = false;
@@ -174,6 +203,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
         int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk + (passes_left == 1 ? ride : 0));
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
+        cap_tok0_ = at;
         if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
         if (n == 0) break;   // a stop inside the pass: its rows are not in
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
