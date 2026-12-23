@@ -189,6 +189,7 @@ bool Session::init(std::string& err) {
         pooled.set_unmapped(kSessionGraphs);   // what a running slot takes from the pool at least, its window graphs counted in it
     }
     logits_ = (float*) fixed;
+    head_logits_ = logits_;
     m_.set_least(pooled_[0].least_backing());
     if (m_.has_drafter()) ds_ = std::make_unique<DraftState>();
     lay_own(pick_, lp_, ds_.get(), g_, m_.verify_rows(), [&](size_t bytes) { return alloc(bytes, ok); });

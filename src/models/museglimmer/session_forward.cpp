@@ -47,25 +47,28 @@ int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int3
 }
 
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions,
-                      bool tree) {
+                      bool tree, float* out_logits) {
+    float* out = out_logits ? out_logits : logits_;
+    const bool use_blog = out != logits_;
     const int64_t keys = stage(tokens, rows, pos0, positions);
     if (tree)
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
-    const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
-    if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err) && check(err);
+    const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) use_blog << 61) | ((uint64_t) keys << 16) |
+                         ((uint64_t) head << 8) | (uint64_t) rows;
+    if (m_.cut().split()) return split_window(rows, head, keys, out, key, err) && check(err);
     if (cap_prompt_n_ > 0 && prefill::act_capture_enabled()) {
-        body(rows, head, keys, logits_, tree);
+        body(rows, head, keys, out, tree);
         return check(err);
     }
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
     if (direct_.insert(key).second) {   // a shape's first window runs direct
-        body(rows, head, keys, logits_, tree);
+        body(rows, head, keys, out, tree);
         return check(err);
     }
     core::CapturedGraph gr;
     if (!gr.begin(stream_, err)) return false;
-    body(rows, head, keys, logits_, tree);
+    body(rows, head, keys, out, tree);
     if (!gr.end(stream_, err)) return false;
     if (!gr.launch(stream_, err)) return false;
     graphs_.emplace(key, std::move(gr));
@@ -193,7 +196,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         Attn a;
         a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;
-        a.max_keys = s.window > 0 ? s.window : full_keys;
+        a.max_keys = s.window > 0 ? std::min<int64_t>(s.window, full_keys) : full_keys;
         a.scratch = x.attn_scr;
         a.act = x.act;
         a.tree = p.tree;
@@ -299,7 +302,7 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     sp.logit_bias = draws_.bias();
     history_len_ = r.history != nullptr ? r.history_len : 0;
     if (history_len_ > 0) {
-        const size_t n = (size_t) m_.verify_rows() * history_len_;
+        const size_t n = (size_t) std::max(m_.verify_rows(), rows) * history_len_;
         if (d_hist_len_ < n) {
             bool ok = true;
             d_hist_ = (int32_t*) alloc(n * 4, ok);
@@ -314,7 +317,7 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     }
     sampling_ = sp;
     sp.row_offsets = offsets;
-    bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
+    bk::sample_tokens(head_logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
     if (cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
         err = "the pick failed";
         return nullptr;

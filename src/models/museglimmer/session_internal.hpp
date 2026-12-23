@@ -75,6 +75,7 @@ struct Shared {
     uint8_t* bga2_gate = nullptr;                                        // per-row BGA2 gate [R]
     int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
     model::BatchShared batch;
+    int running_slots = 1;                                               // active slots in the current round (round_begin)
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
     PromptPath prompt;
@@ -159,13 +160,23 @@ public:
     int max_verify_window() const override { return kRows; }
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
-    int max_lookup_window() const override { return max_window() == kRows ? m_.verify_rows() : max_window(); }
+    model::Result round_begin(int running) override {
+        if (sh_) sh_->running_slots = running;
+        return {};
+    }
+    int max_lookup_window() const override {
+        if (max_window() != kRows) return max_window();
+        if (m_.solo_series_capable() && sh_ && sh_->blog && sh_->R >= kLookupRows) return kLookupRows;
+        return m_.verify_rows();
+    }
     bool draft_on_admission() const override { return alone() && ds_ && !m_.cut().split(); }
     bool skip_draft_for_series(int rows) const override {
         return (rows == 2 * kRows || rows == kLookupRows) && rows <= max_lookup_window();
     }
     int window_limit(int64_t pos) const override {
         if (max_lookup_window() <= kRows) return 0;
+        // Multi-slot rounds stay within per-slot logits_ (kRows); a lone slot borrows Shared::blog up to kLookupRows.
+        if (m_.solo_series_capable() && sh_ && sh_->running_slots > 1) return kRows;
         // The next neural window already needs its pages. Check the same budget before that
         // reservation, when deciding whether a full lookup can replace the draft pass.
         const auto& kv = pooled_[0];
@@ -224,7 +235,7 @@ private:
     int64_t stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions, const uint8_t* gates = nullptr);
     /// `tree`: the rows' key tables staged in tree_h_ (a tree window's rows; positions then each row's own)
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions = nullptr,
-                 bool tree = false);
+                 bool tree = false, float* out_logits = nullptr);
     bool check(std::string& err);
     KvSegs kv_segs(int l) const;
     void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
@@ -237,7 +248,7 @@ private:
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);
-    core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }
+    core::HeadRows head_rows() const { return {head_logits_, stream_, d_hist_, history_len_}; }
     // A window may return with its drafter commit still running when the model has one session: no other session's call
     // can touch the shared scratch, and the next call on this stream (the drafter's block) queues behind it. With more
     // sessions every call syncs its stream before it returns (Shared). The picks are read after their own sync.
@@ -278,6 +289,7 @@ private:
     const int32_t* staged_h_ = nullptr;                // the last stage's tokens and positions (pinned)
     const model::BatchView* view_ = nullptr;
     float* logits_ = nullptr;
+    float* head_logits_ = nullptr;
     float* lp_ = nullptr;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     int32_t* tree_h_ = nullptr;   // pinned staging of a tree window's key tables and depths (Shared::tree's layout)

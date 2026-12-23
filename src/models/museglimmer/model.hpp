@@ -102,6 +102,12 @@ public:
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
     uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's weight bytes (the load log's figure)
     int verify_rows() const { return museglimmer::verify_rows(pack_, flags_, cut_.split()); }
+    /// Multi-slot NVFP4 DFlash-2 server can borrow idle Shared::blog rows (kLookupRows) for a lone slot's
+    /// complete greedy suffix series without allocating wider per-slot logits.
+    bool solo_series_capable() const {
+        return sessions() > 1 && has_drafter() && flags_.spec == kRows && pack_.geo.draft.block == kRows &&
+               !pack_.has_stq && !pack_.mx8 && !cut_.split() && window_rows() >= kLookupRows;
+    }
     int window_rows() const { return std::max(verify_rows(), museglimmer::window_rows(sessions())); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
     const CardCut& cut() const { return cut_; }
