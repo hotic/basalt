@@ -77,7 +77,7 @@ __global__ void gated_q8_planes_vec4_kernel(const float* __restrict__ g, const f
     char4 q{(signed char) __float2int_rn(v.x * id), (signed char) __float2int_rn(v.y * id),
             (signed char) __float2int_rn(v.z * id), (signed char) __float2int_rn(v.w * id)};
     *reinterpret_cast<char4*>(codes + off) = q;
-    if ((lane & 7) == 0) scales[k * sc_ld + r] = d;
+    basalt::prefill::q8::store_act_scale<8>(scales + k * sc_ld, r, rows, sc_ld, d);
 }
 
 // A warp per row.
@@ -520,15 +520,18 @@ add_norm_ablate_hc_post_kernel(const float* __restrict__ a, const float* __restr
 #pragma unroll
         for (int s = 0; s < 4; ++s) xs[s] = reinterpret_cast<const float4*>(xr + (size_t) s * E)[i];
 #pragma unroll
-        for (int s = 0; s < 4; ++s) {
-            const float h0 = cf[8 + s * 4 + 0], h1 = cf[8 + s * 4 + 1], h2 = cf[8 + s * 4 + 2], h3 = cf[8 + s * 4 + 3];
-            const float hp = cf[4 + s];
-            const float4 r = make_float4(
-                h0 * xs[0].x + h1 * xs[1].x + h2 * xs[2].x + h3 * xs[3].x + hp * fv.x,
-                h0 * xs[0].y + h1 * xs[1].y + h2 * xs[2].y + h3 * xs[3].y + hp * fv.y,
-                h0 * xs[0].z + h1 * xs[1].z + h2 * xs[2].z + h3 * xs[3].z + hp * fv.z,
-                h0 * xs[0].w + h1 * xs[1].w + h2 * xs[2].w + h3 * xs[3].w + hp * fv.w);
-            reinterpret_cast<float4*>(orow + (size_t) s * E)[i] = r;
+        for (int d = 0; d < 4; ++d) {
+            const float post = cf[4 + d];
+            float4 o = make_float4(fv.x * post, fv.y * post, fv.z * post, fv.w * post);
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const float cc = cf[8 + s * 4 + d];
+                o.x = fmaf(xs[s].x, cc, o.x);
+                o.y = fmaf(xs[s].y, cc, o.y);
+                o.z = fmaf(xs[s].z, cc, o.z);
+                o.w = fmaf(xs[s].w, cc, o.w);
+            }
+            reinterpret_cast<float4*>(orow)[(size_t) d * n4 + i] = o;
         }
     }
 }

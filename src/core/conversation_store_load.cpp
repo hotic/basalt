@@ -228,7 +228,7 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         img.geometry = src.geometry;
         img.layer_lo = src.layer_lo;
         img.layer_hi = src.layer_hi;
-        img.cvec = src.cvec;
+        img.adapter = src.adapter;
         img.bga2 = src.bga2;
         if (cut.root >= 0) {
             ConversationCheckpoint root = src.checkpoints[(size_t) cut.root];
@@ -306,15 +306,15 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
     std::copy(std::begin(h.geometry), std::end(h.geometry), img.geometry.begin());
     img.layer_lo = h.layer_lo;
     img.layer_hi = h.layer_hi;
-    const bool cvec = (h.cvec & 1u) != 0;
-    const bool bga2 = (h.cvec & 2u) != 0;
-    img.cvec = cvec;
+    const uint64_t adapter = (uint64_t) h.position;
+    const bool bga2 = (h.pad & 1u) != 0;
+    img.adapter = adapter;
     img.bga2 = bga2;
     // a block or state file checks out against the token prefix it belongs to as well as its bytes
     auto open_part = [&](char kind, uint64_t key, int64_t prefix_tokens, int64_t position) -> bool {
         if (!open_file(part_name(identity_, kind, key), kind == 'b' ? kBlockFile : kStateFile, key)) return false;
         const Opened& f = opened.back();
-        const uint64_t prefix = key_of(all_ids.data(), (size_t) prefix_tokens, all_imgs, cvec, bga2);
+        const uint64_t prefix = key_of(all_ids.data(), (size_t) prefix_tokens, all_imgs, adapter, bga2);
         if (f.h.prefix_key != prefix || f.h.position != position ||
             content_key(f.tab, f.hashes, prefix) != key) {
             error = "its bytes or its tokens do not match its key";

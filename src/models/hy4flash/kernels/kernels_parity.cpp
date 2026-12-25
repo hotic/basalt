@@ -148,6 +148,106 @@ void test_add_norm_rows() {
     cudaStreamDestroy(st);
 }
 
+// add_norm_ablate_hc_post: (1) unfired BGA3 must be 0-ULP bitwise identical to add_norm_hc_post on asymmetric H_res;
+// (2) fired 3-axis sequential ReLU ablation must match CPU double reference + asymmetric H_res hc_post.
+void test_add_norm_ablate_hc_post() {
+    const int E = 3072, stride = 24, T = 4, n_axes = 3, site = 2;
+    const int n_sites = 4;
+    std::vector<float> ra = randn((size_t) T * E), rb = randn((size_t) T * E, 0.3f), w = randn(E, 0.2f),
+                       x = randn((size_t) T * 4 * E), cf = randn((size_t) T * stride, 0.5f);
+    for (float& v : w) v += 1.0f;
+    // Deliberately asymmetric 4x4 H_res in cf[8..23] so transposed indexing fails immediately
+    for (int t = 0; t < T; ++t) {
+        for (int s = 0; s < 4; ++s)
+            for (int d = 0; d < 4; ++d)
+                cf[(size_t) t * stride + 8 + s * 4 + d] = (s == d ? 0.7f : 0.0f) + 0.13f * (float) s - 0.29f * (float) d;
+    }
+
+    std::vector<float> dir((size_t) n_sites * n_axes * E, 0.0f), det((size_t) n_sites * n_axes * E, 0.0f);
+    std::vector<float> params((size_t) n_sites * n_axes * 4, 0.0f);
+    auto set_unit = [&](std::vector<float>& buf, int ax, float scale) {
+        std::vector<float> v = randn(E, scale);
+        double n2 = 0.0;
+        for (float f : v) n2 += (double) f * f;
+        float inv = (float) (1.0 / std::sqrt(n2));
+        for (int i = 0; i < E; ++i) buf[((size_t) site * n_axes + ax) * E + i] = v[i] * inv;
+    };
+    for (int ax = 0; ax < n_axes; ++ax) {
+        set_unit(dir, ax, 0.5f + 0.1f * ax);
+        set_unit(det, ax, 0.4f + 0.1f * ax);
+        float* ap = &params[((size_t) site * n_axes + ax) * 4];
+        ap[0] = 1.5f + 0.3f * ax;  // w
+        ap[1] = -0.25f;            // c
+        ap[2] = 0.0f;              // floor = 0.0
+        ap[3] = 1e9f;              // thresh (unfired)
+    }
+    std::vector<int> state = {1 | 2 | (n_axes << 8), 0};  // enabled | has_det | n_axes=3
+    float *da = dev(ra), *db = dev(rb), *dw = dev(w), *dx = dev(x), *dc = dev(cf);
+    float *ddir = dev(dir), *ddet = dev(det), *dpar = dev(params);
+    int* dst = nullptr;
+    cudaMalloc(&dst, state.size() * sizeof(int));
+    cudaMemcpy(dst, state.data(), state.size() * sizeof(int), cudaMemcpyHostToDevice);
+    float *dref = devf((size_t) T * 4 * E), *dgot = devf((size_t) T * 4 * E);
+    cudaStream_t st;
+    cudaStreamCreate(&st);
+
+    // 1. Unfired 0-ULP bitwise parity against add_norm_hc_post
+    bool bit_same = true;
+    for (const float* b : {(const float*) db, (const float*) nullptr}) {
+        for (int rows : {1, 2, 4}) {
+            cudaMemset(dref, 0, (size_t) rows * 4 * E * 4);
+            cudaMemset(dgot, 0, (size_t) rows * 4 * E * 4);
+            add_norm_hc_post(da, b, dw, 1e-6f, dx, dc, stride, rows, E, dref, st);
+            add_norm_ablate_hc_post(da, b, dw, 1e-6f, dx, dc, stride, dpar, ddir, ddet, dst, nullptr, site, rows, E, dgot, st);
+            cudaStreamSynchronize(st);
+            std::vector<float> hr = host(dref, (size_t) rows * 4 * E), hg = host(dgot, (size_t) rows * 4 * E);
+            bit_same = bit_same && (std::memcmp(hr.data(), hg.data(), hr.size() * 4) == 0);
+        }
+    }
+    std::printf("%-30s %s\n", "add_norm_ablate_hc_post 0-ULP", bit_same ? "bitwise" : "FAIL");
+    failures += !bit_same;
+
+    // 2. Fired 3-axis ablation numerical parity against CPU double reference
+    for (int ax = 0; ax < n_axes; ++ax) params[((size_t) site * n_axes + ax) * 4 + 3] = -1e9f;
+    cudaMemcpy(dpar, params.data(), params.size() * sizeof(float), cudaMemcpyHostToDevice);
+    add_norm_ablate_hc_post(da, db, dw, 1e-6f, dx, dc, stride, dpar, ddir, ddet, dst, nullptr, site, T, E, dgot, st);
+    cudaStreamSynchronize(st);
+    std::vector<float> got = host(dgot, (size_t) T * 4 * E);
+    std::vector<double> want((size_t) T * 4 * E, 0.0);
+    for (int t = 0; t < T; ++t) {
+        std::vector<double> y(E);
+        double sq = 0.0;
+        for (int i = 0; i < E; ++i) {
+            double v = (double) ra[(size_t) t * E + i] + (double) rb[(size_t) t * E + i];
+            y[i] = v;
+            sq += v * v;
+        }
+        double inv = 1.0 / std::sqrt(sq / E + 1e-6);
+        for (int i = 0; i < E; ++i) y[i] = y[i] * inv * (double) w[i];
+        for (int ax = 0; ax < n_axes; ++ax) {
+            const float* ap = &params[((size_t) site * n_axes + ax) * 4];
+            double dr = 0.0;
+            for (int i = 0; i < E; ++i) dr += y[i] * (double) dir[((size_t) site * n_axes + ax) * E + i];
+            double coeff = (double) ap[0] * std::max(dr - (double) ap[1], (double) ap[2]);
+            if (coeff != 0.0) {
+                for (int i = 0; i < E; ++i) y[i] -= coeff * (double) dir[((size_t) site * n_axes + ax) * E + i];
+            }
+        }
+        for (int d = 0; d < 4; ++d) {
+            double post = (double) cf[(size_t) t * stride + 4 + d];
+            for (int i = 0; i < E; ++i) {
+                double acc = y[i] * post;
+                for (int s = 0; s < 4; ++s)
+                    acc += (double) x[((size_t) t * 4 + s) * E + i] * (double) cf[(size_t) t * stride + 8 + s * 4 + d];
+                want[((size_t) t * 4 + d) * E + i] = acc;
+            }
+        }
+    }
+    report("add_norm_ablate_hc_post 3-ax", got, want, 1e-4);
+    cudaFree(dst);
+    cudaStreamDestroy(st);
+}
+
 void test_router() {
     const int NE = 512, E = 3072, K = 16;
     std::vector<float> x = randn(E), gate = randn((size_t) NE * E, 0.05f), bias = randn(NE, 0.3f);
@@ -569,6 +669,7 @@ int main() {
     test_engram();
     test_indexer();
     test_select_long();
+    test_select_crowded_bin();
     bench_indexer_batch();
     test_fp8();
     test_query();
@@ -583,6 +684,7 @@ int main() {
     test_read_ahead();
     bench_hc_plain();
     bench_mla();
+    test_add_norm_ablate_hc_post();
     std::printf(failures ? "FAILED\n" : "all ok\n");
     return failures ? 1 : 0;
 }
