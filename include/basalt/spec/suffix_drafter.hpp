@@ -21,7 +21,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace basalt::spec {
@@ -105,6 +107,43 @@ private:
     bool enabled_ = true;
 };
 
+/// Immutable per-request external candidate bank (EnvDraft: file bodies, tool outputs,
+/// tool-call envelopes) indexed by 3-gram and LONG_ORDER-gram open-addressing tables plus
+/// 2-gram tool-envelope start anchors. Never pollutes local history or SharedHistory.
+struct CandidateBank {
+    static constexpr size_t kMaxTokens = 65536;
+    static constexpr int32_t kSep = -1;
+    static constexpr int WAYS = 8;
+    static constexpr int LONG_ORDER = 8;
+
+    struct Slot {
+        uint64_t key = 0;
+        uint32_t latest = 0;
+        uint32_t older = 0;
+    };
+    struct Older {
+        uint32_t pos[WAYS - 1] = {};
+    };
+    struct StartAnchor {
+        int32_t t0 = 0;
+        int32_t t1 = 0;
+        uint32_t end_pos = 0;
+    };
+
+    std::vector<int32_t> tokens;
+    std::vector<Slot> table_, long_;
+    std::vector<Older> older_;
+    size_t mask_ = 0;
+    std::vector<StartAnchor> starts_;
+
+    static std::shared_ptr<const CandidateBank> build(
+        const std::vector<std::pair<std::vector<int32_t>, bool>>& chunks,
+        size_t max_tokens = kMaxTokens);
+
+    int lookup(const std::function<int32_t(size_t)>& at, size_t tot, int min_match, int max_match,
+               int max_k, int32_t* out, int* match_out, size_t* end_out = nullptr) const;
+};
+
 class SuffixDrafter {
 public:
     static constexpr int WAYS = 8;
@@ -158,6 +197,12 @@ public:
     void append(int32_t token) { append(&token, 1); }
     /// Attach an optional cross-request SharedHistory ring (null detaches).
     void attach_shared(SharedHistory* shared) { shared_ = shared; seq_cursor_.reset(); }
+    /// Attach an immutable per-request EnvDraft CandidateBank (null detaches).
+    void attach_bank(std::shared_ptr<const CandidateBank> bank) {
+        bank_ = std::move(bank);
+        bank_cursor_next_ = 0;
+        bank_cursor_anchored_ = false;
+    }
     /// Append a committed output token to both local history and attached SharedHistory.
     void append_output(int32_t token);
 
@@ -216,6 +261,9 @@ private:
     size_t cursor_next_ = 0;
     SharedHistory* shared_ = nullptr;
     SharedHistory::Cursor seq_cursor_{};
+    std::shared_ptr<const CandidateBank> bank_;
+    size_t bank_cursor_next_ = 0;
+    bool bank_cursor_anchored_ = false;
 };
 
 }  // namespace basalt::spec

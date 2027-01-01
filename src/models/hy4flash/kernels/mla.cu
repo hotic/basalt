@@ -783,11 +783,19 @@ void attend_impl(const float* qcur, const C* cache, const RowSpans& r, int n_tok
 template <typename C>
 void query_impl(const void* w_kb, const float* q, const float* kv_raw, const float* kv_norm, const MlaArgs& a, const int32_t* pos, int n_tok,
                 int ring, float* qcur, C* cache, void* stream) {
-    if (n_tok < 1 || n_tok > kAttTok) basalt::throw_invalid("mla_query: 1 to 8 rows");
+    if (n_tok < 1 || (a.block_local && n_tok > kAttTok)) basalt::throw_invalid("mla_query: invalid row count");
     if (a.nope != 192 || ((uintptr_t) w_kb & 15)) basalt::throw_invalid("mla_query: k_b rows of 192, 16-byte aligned");
-    const int nb = a.nope / 32, ltr = gemv_rows_log2(a.rank, nb, n_tok, kQueryTile), tr = 1 << ltr;
-    query_kernel<C, 6><<<a.heads * (a.rank / tr) + n_tok, kThreads, gemv_smem(tr, nb, n_tok), (cudaStream_t) stream>>>(
-        (const uint8_t*) w_kb, q, kv_raw, kv_norm, a, pos, n_tok, ring, ltr, qcur, cache);
+    const int nb = a.nope / 32;
+    const size_t q_stride = (size_t) a.heads * (a.nope + a.rope);
+    const size_t kv_stride = (size_t) (a.rank + a.rope);
+    const size_t qc_stride = (size_t) a.heads * kv_stride;
+    for (int t0 = 0; t0 < n_tok; t0 += kAttTok) {
+        const int T = std::min(kAttTok, n_tok - t0);
+        const int ltr = gemv_rows_log2(a.rank, nb, T, kQueryTile), tr = 1 << ltr;
+        query_kernel<C, 6><<<a.heads * (a.rank / tr) + T, kThreads, gemv_smem(tr, nb, T), (cudaStream_t) stream>>>(
+            (const uint8_t*) w_kb, q + (size_t) t0 * q_stride, kv_raw + (size_t) t0 * kv_stride, kv_norm, a, pos + t0, T, ring, ltr,
+            qcur + (size_t) t0 * qc_stride, cache);
+    }
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

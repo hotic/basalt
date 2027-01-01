@@ -122,6 +122,24 @@ public:
 
     // DFLY HOOK: --spec sets the window (DeepSeek's rule: 0 or 1 is plain decode), and the drafter's calls (dfly.hpp)
     int max_window() const override { return std::clamp(m_.spec(), 1, kMaxWindow); }
+    // On off-card tiers with ahead-of-time warm_routes_, keep ordinary lookups on the T=8 replayed path
+    // and restrict 16-row wide windows to complete solo periodic series.
+    int max_lookup_window() const override {
+        return (m_.batch_rows() >= 16 && max_window() > 1 && !warm_routes_) ? 16 : max_window();
+    }
+    int max_greedy_lookup_window() const override { return max_lookup_window(); }
+    int solo_series_rows(const SeriesHistory&) const override {
+        return (m_.batch_rows() >= 16 && max_window() > 1) ? 16 : 0;
+    }
+    model::Result round_begin(int running) override {
+        if (sc_) sc_->running_slots = running;
+        if (split_ && cs_[1].sc) cs_[1].sc->running_slots = running;
+        return {};
+    }
+    int window_limit(int64_t) const override {
+        if (max_lookup_window() <= max_window()) return 0;
+        return (sc_ && sc_->running_slots > 1) ? max_window() : 0;
+    }
     bool copy_drafts() const override { return max_window() > 1; }
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
@@ -265,7 +283,7 @@ private:
     void gemm_n(const DevTensor* w, float* y, int n_out, int R);
     // A decode row's products (a session's window, or a batch window of any rows) take the single-row kernels' arithmetic; a
     // prompt chunk of more rows takes MMQ. The class, not the count, picks it: a row's bits are the same in any window.
-    bool win(int R) const { return R <= kMaxWindow || !bsegs_.empty(); }
+    bool win(int R) const { return R <= kMaxWindow || !bsegs_.empty() || wide_bufs_; }
     const DevTensor* T(int l, const char* s) const { return m_.tensor(l, s); }
     const float* F(int l, const char* s) const { return (const float*) m_.tensor(l, s)->ptr; }
     MlaArgs mla_args(int heads, float base) const;
@@ -624,7 +642,8 @@ private:
     // session_decode.cpp
     void diag_sync();
     void dump(const std::string& name, const float* d, int64_t n);
-    core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }   // on the head card
+    float* active_logits() const { return last_wide_logits_ && sc_ && sc_->wide_logits ? sc_->wide_logits : logits_; }
+    core::HeadRows head_rows() const { return {active_logits(), stream_, d_hist_, history_len_}; }   // on the head card
     bool pick(const model::DecodeRequest& r, int t0, int rows, std::string& err);
     bool draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err);
 
@@ -859,6 +878,7 @@ private:
     int32_t img_start_ = 0;              // the first position of the block being fed
     int img_nx_ = 1, img_j_ = 0;         // its columns (newline included) and the row of its first run row
     int last_rows_ = 0;
+    bool last_wide_logits_ = false;
     int64_t cap_prompt_n_ = 0;
     uint8_t bga2_gate_ = 1;
     // prompt timing (host wall time at the sync points): the work queued before a layer's MoE, the MoE itself, the Engram's reads

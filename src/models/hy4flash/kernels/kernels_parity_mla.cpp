@@ -311,7 +311,7 @@ void test_query() {
         const int W = a.rank + a.rope, Q = a.nope + a.rope, pos0 = 650, cap = 1000;
         Q8 kb = make_q8(heads * a.rank, a.nope);
         uint8_t* dkb = dev(kb.bytes);
-        for (int T : {1, 6}) {
+        for (int T : {1, 6, 16}) {
             std::vector<float> q = randn((size_t) T * heads * Q), kvraw = randn((size_t) T * W), norm = randn(a.rank, 0.2f);
             for (auto& v : norm) v += 1.f;
             std::vector<int32_t> pos(T);

@@ -623,7 +623,7 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
         if (!peer->arm(limited, h_x_, G, K, core::policy::peer_groups(G), err)) return false;
         pd.peer = peer;
     }
-    const bool warm = warm_routes_ && graphs_ && bsegs_.empty() && tl > 0;
+    const bool warm = warm_routes_ && graphs_ && bsegs_.empty() && !wide_bufs_ && tl > 0;
     if (warm && !warm_experts(tl, G, err)) return false;
     const bool ready = await_ids(err);
     if (warm) tier_->pool()->warm_stop();

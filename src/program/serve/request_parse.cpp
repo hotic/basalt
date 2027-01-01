@@ -6,6 +6,7 @@
 #include "logprobs.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 namespace basalt::program::serve {
@@ -57,6 +58,8 @@ Flow Request::parse() {
     req_reply = -1;         // reply=N: the ids past the first N are the reply this request continues, the server's close tokens included
     req_gprompt = -1;       // gprompt=N: the first N ids are the prompt, the rest tokens the request has already generated
     req_bga2 = -1;  // bga2=0|1: per-request BGA2 soft gate (-1 = default gate)
+    req_envbank = 0;
+    req_bank.reset();
     req_relax = default_relax();   // relax=P: this request's --relaxed-drafting (0 = exact)
     // ppl=K [ppl_t=T]: quality gate (basalt/program/ppl_gate.hpp) - chunk K of --ppl-base, the rest of
     // the chunk teacher-forced through verify windows of T tokens, every token committed; ppl_score=0 forces
@@ -101,6 +104,7 @@ Flow Request::parse() {
             else if (key == "gprompt") req_gprompt = std::atoll(tok.c_str() + eq + 1);
             else if (key == "adapter") adapter_name = tok.substr(eq + 1);
             else if (key == "bga2") req_bga2 = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
+            else if (key == "envbank") req_envbank = std::strtoull(tok.c_str() + eq + 1, nullptr, 10);
             else if (key == "temperature") req_temperature = fv;
             else if (key == "think_temp") req_think_temperature = fv;
             else if (key == "think_close") req_think_close = std::atoi(tok.c_str() + eq + 1);
@@ -144,6 +148,7 @@ Flow Request::parse() {
         }
     }
 
+    if (req_envbank > 0) req_bank = runtime_.get_envbank(req_envbank);
     bool known = true;
     req_adapter = runtime_.adapter_id(adapter_name, known);
     if (!known) { std::printf("ERR adapter: no adapter has the name '%s'\n", adapter_name.c_str()); return Flow::next; }

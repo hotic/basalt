@@ -323,7 +323,7 @@ int run_draft_policy_test() {
         const float zero[20] = {};
         check(full.window(zero, 20) == 1, "zero-acceptance drafts do not pick t >= 17");
         const double cost = full.cost_ms(DraftPolicy::kMaxT);
-        full.observe(true, 64, 63, 0, 100.0);
+        full.observe(true, DraftPolicy::kMaxT * 2, DraftPolicy::kMaxT * 2 - 1, 0, 100.0);
         check(full.cost_ms(DraftPolicy::kMaxT) == cost, "a wider series leaves the calibrated costs alone");
         full.observe_cost(17, 40.0);
         bool finite_after = true;
@@ -351,6 +351,17 @@ int run_draft_policy_test() {
         bool settled = true;
         for (int t = 1; t <= 6; ++t) settled = settled && std::fabs(p.cost_ms(t) - 25.0) < 1.0;
         check(settled && p.window(sure, 5) == 6, "after them, even rounds settle every cost and sure drafts fill the window");
+    }
+    {   // kMaxT == 64 supports 64-row wide lookup policies
+        check(DraftPolicy::kMaxT == 64, "DraftPolicy::kMaxT is raised to 64");
+        DraftPolicy p64(64, 0.03, /*timed=*/false, /*off_card_share=*/0.0);
+        check(p64.max_t() == 64, "DraftPolicy(64) retains max_t == 64");
+        bool inc = true;
+        for (int t = 2; t <= 64; ++t) inc = inc && (p64.cost_ms(t) > p64.cost_ms(t - 1));
+        check(inc, "DraftPolicy(64) prior costs increase strictly through t=64");
+        for (int i = 0; i < 20; ++i) p64.observe(true, 64, 63, 32, 1.0 + 0.14 * 63.0);
+        const auto pk = p64.choose(4, 63, 32);
+        check(pk.lookup && pk.t > 32 && pk.t <= 64, "DraftPolicy(64) can pick wide lookup windows past 32");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

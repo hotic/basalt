@@ -450,6 +450,10 @@ public:
     std::mutex gent_mu{};
     std::map<uint64_t, std::vector<int32_t>> gent_ids{};   // tokenized prompts waiting for their request line, by sequence
     uint64_t gent_seq{};
+    // Per-request EnvDraft candidate banks, populated on the reader thread via ENVBANK and released via ENVFREE.
+    std::map<uint64_t, std::shared_ptr<const basalt::spec::CandidateBank>> envbanks{};
+    void free_envbank(uint64_t id);
+    std::shared_ptr<const basalt::spec::CandidateBank> get_envbank(uint64_t id);
     // ---- the slots: a prompt the server sends once (`PROMPT`: text the engine tokenizes, `PROMPTI`: ids) and then names by
     // handle (`#<handle>[+<id>,...]` where a GEN line has its ids), so a request that runs in several engine runs or
     // waits for a slot does not send or tokenize it again.  The input thread takes it in and answers `PROMPT <handle>
@@ -761,6 +765,8 @@ public:
     bool ram_stopped();
     bool batch_on();
     bool try_next_line(std::string& out);
+    FILE* draft_log();
+    void write_draft_log(std::string_view text);
 };
 
 }  // namespace basalt::program::serve

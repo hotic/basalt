@@ -38,7 +38,7 @@ bool Session::ffn(int l, int R, std::string& err, bool fuse_tail) {
                 swiglu_q8_planes(gate, up, n, g_.n_ff, mmq_xq_, stream_);
                 q8::gemm(static_cast<const int8_t*>(wdn->ptr), q8_sc_get(wdn, g_.n_ff, E),
                          E, g_.n_ff, mmq_xq_, n, mlp_, E, q8::Epilogue::Store, stream_);
-            } else if (n > kMaxWindow && !wdn->q8_planes && mmq::built() && mmq::fits(wdn->type, E) && g_.n_ff % 4 == 0 && g_.n_ff <= 16384) {
+            } else if (!win(n) && !wdn->q8_planes && mmq::built() && mmq::fits(wdn->type, E) && g_.n_ff % 4 == 0 && g_.n_ff <= 16384) {
                 if (loaded_.insert({(int) wdn->type + 100 * card_, E}).second) mmq::load(wdn->type, E);
                 mmq::swiglu_clamped_quantize(gate, up, mmq_xq_, wdn->type, n, g_.n_ff, 0.0f, stream_, nullptr,
                                              /*exact_exp=*/true);
@@ -148,7 +148,7 @@ bool Session::moe(int l, int R, std::string& err, bool fuse_tail) {
         } else if (!moe_prompt(l, tl, R, lay, err)) {
             return false;
         }
-    } else if (!bsegs_.empty()) {   // a batch window's rows in one group
+    } else if (!bsegs_.empty() || wide_bufs_) {   // a wide or batch window's rows in one group
         if (!moe_group(l, tl, lay, 0, R, err)) return false;
     } else {
         for (int g0 = 0; g0 < R; g0 += kMaxWindow)
@@ -232,7 +232,7 @@ void Session::moe_head(int l, int R, bool prompt) {
     } else {
         quant_n(R);
         gemm_n(wrd, xlat_, L, R);
-        if (!prompt) publish(0, bsegs_.empty() ? std::min(kMaxWindow, R) : R);   // a batch window's rows in one group
+        if (!prompt) publish(0, (!bsegs_.empty() || wide_bufs_) ? R : std::min(kMaxWindow, R));   // a wide or batch window's rows in one group
         if (win(R) && q8p_pair(wsg, wsu)) {
             q8p_mmvq_pair(wsg, wsu, xq_n_, sg, g_.n_ff_exp, su, g_.n_ff_exp, E, R);
         } else {

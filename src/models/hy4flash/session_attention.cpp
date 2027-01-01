@@ -204,21 +204,26 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
         }
     } else if (!(phases & kTail)) {   // each segment over its own cache
         const float* sinks = F(l, "attn_sinks.weight");
+        // Under win(R), chunk by kMaxWindow so wide lookup stays on attend_kernel (0-ULP decode parity + full SM occupancy).
+        const int att_step = win(R) ? kMaxWindow : R;
         each_seg(pos0, R, [&](const Seg& sg) {
             const uint8_t* cache = sg.s->cache_[(size_t) l];
-            RowSpans rs;
-            rs.firsts = meta_d_ + sg.row0;
-            rs.counts = meta_d_ + arows_ + sg.row0;
-            if (!swa) {
-                rs.cells = icells_ + (size_t) sg.row0 * cells_stride_;
-                rs.cells_stride = cells_stride_;
-                rs.fill = meta_d_ + 2 * arows_ + sg.row0;
+            for (int t0 = 0; t0 < sg.rows; t0 += att_step) {
+                const int n = std::min(att_step, sg.rows - t0);
+                RowSpans rs;
+                rs.firsts = meta_d_ + sg.row0 + t0;
+                rs.counts = meta_d_ + arows_ + sg.row0 + t0;
+                if (!swa) {
+                    rs.cells = icells_ + (size_t) (sg.row0 + t0) * cells_stride_;
+                    rs.cells_stride = cells_stride_;
+                    rs.fill = meta_d_ + 2 * arows_ + sg.row0 + t0;
+                }
+                const float* qc = qcur_ + (size_t) (sg.row0 + t0) * H * kRowWidth;
+                float* ol = olat_ + (size_t) (sg.row0 + t0) * H * rank;
+                if (packed) mla_attend(qc, cache, rs, n, sinks, a, ring, max_cells(l), attw_, ol, stream_);
+                else if (f32()) mla_attend(qc, (const float*) cache, rs, n, sinks, a, ring, max_cells(l), attw_, ol, stream_);
+                else mla_attend(qc, (const uint16_t*) cache, rs, n, sinks, a, ring, max_cells(l), attw_, ol, stream_);
             }
-            const float* qc = qcur_ + (size_t) sg.row0 * H * kRowWidth;
-            float* ol = olat_ + (size_t) sg.row0 * H * rank;
-            if (packed) mla_attend(qc, cache, rs, sg.rows, sinks, a, ring, max_cells(l), attw_, ol, stream_);
-            else if (f32()) mla_attend(qc, (const float*) cache, rs, sg.rows, sinks, a, ring, max_cells(l), attw_, ol, stream_);
-            else mla_attend(qc, (const uint16_t*) cache, rs, sg.rows, sinks, a, ring, max_cells(l), attw_, ol, stream_);
         });
     }
     if (!(phases & kOutput)) return true;
@@ -282,11 +287,12 @@ void Session::indexer(int l, int64_t pos0, int R, bool selecting, const std::vec
     gemm(T(l, "indexer.attn_q_b.weight"), qan_, iq_, g_.q_lora, a.heads * D, R);
     each_seg(pos0, R, [&](const Seg& sg) { idx_rope_heads(iq_ + (size_t) sg.row0 * a.heads * D, a, (int) sg.pos0, sg.rows, stream_); });
     f32_gemm_rows(xn_, F(l, "indexer.proj.weight"), a.heads, E, 1.0f / std::sqrt((float) (D * a.heads)), R, iw_, stream_);
-    // each segment's rows that select over its own pooled keys, kIdxRows at a time
+    // each segment's rows that select over its own pooled keys: kMaxWindow under win(R) for 0-ULP decode order, else kIdxRows
     const int max_stride = (int) (m_.context() / P + 1);
+    const int idx_step = win(R) ? kMaxWindow : kIdxRows;
     each_seg(pos0, R, [&](const Seg& sg) {
-        for (int t0 = sg.row0; t0 < sg.row0 + sg.rows; t0 += kIdxRows) {
-            const int n = std::min(kIdxRows, sg.row0 + sg.rows - t0);
+        for (int t0 = sg.row0; t0 < sg.row0 + sg.rows; t0 += idx_step) {
+            const int n = std::min(idx_step, sg.row0 + sg.rows - t0);
             int32_t meta[kIdxRows * 3];
             int max_pool = 0;
             for (int i = 0; i < n; ++i) {

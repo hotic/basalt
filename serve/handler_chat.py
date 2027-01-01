@@ -13,6 +13,7 @@ from serve.engine.errors import EngineDied, EngineError, EngineStarting, EngineS
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
+from serve.envdraft_bank import ENVBANK_KEY, ENVDRAFT_HEADER, build_candidate_chunks, envdraft_enabled
 from serve.config import checked_sampling
 from serve.frontend import anthropic_to_messages
 from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, openai_chunks, openai_collect
@@ -34,6 +35,14 @@ def json_bytes(obj) -> bytes:
 
 class ChatRoutes:
     """The Handler methods behind /v1/chat/completions, /v1/responses and /v1/messages."""
+
+    def _attach_envbank(self, req: dict, messages, tools) -> None:
+        req.pop(ENVBANK_KEY, None)
+        if not envdraft_enabled(self.headers.get(ENVDRAFT_HEADER)):
+            return
+        chunks = build_candidate_chunks(messages, tools, self.svc.dialect)
+        if chunks:
+            req[ENVBANK_KEY] = chunks
 
     def _openai(self, req):
         messages, tools, kw = self.svc.dialect.openai_to_messages(req)
@@ -61,6 +70,7 @@ class ChatRoutes:
         kw, commit_date = self._session_date_kw(kw, req, session)
         ids, thinking, max_new = self.svc.prepare(messages, prompt_tools, kw, max_new, force=force,
                                              image_access=self._image_access())
+        self._attach_envbank(req, messages, tools)
         _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
         cancel = self._client_cancel()
         generation = openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
@@ -276,6 +286,7 @@ class ChatRoutes:
         except ValueError as e:                          # too long for the context, or an image without vision
             raise ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None) \
                 from None
+        self._attach_envbank(req, messages, tools)
         _debug_req("responses", req, messages, tools, max_new, thinking, len(ids))
         include = req.get("include") if isinstance(req.get("include"), list) else []
         asm = responses_api.Assembler(req, self.svc.model, len(ids), names,
@@ -308,6 +319,7 @@ class ChatRoutes:
         kw, commit_date = self._session_date_kw(kw, req, session)
         ids, thinking, max_new = self.svc.prepare(messages, prompt_tools, kw, max_new, force=force,
                                              image_access=self._image_access())
+        self._attach_envbank(req, messages, tools)
         _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
         cancel = self._client_cancel()
         generation = anthropic_events(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,

@@ -8,6 +8,7 @@ import threading
 import time
 
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
+from serve.envdraft_bank import ENVBANK_ID_KEY, ENVBANK_KEY
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine.errors import EngineDied, EngineError
 from serve.engine.media_file import MEDIA_NEEDED, MediaFile
@@ -114,13 +115,16 @@ class EngineSolo:
                                              pin_session=pin_session, stamps=stamps)
             return
         self._start_read()
+        chunks = (sampling or {}).get(ENVBANK_KEY)
+        bid = self._send_envbank(run, chunks) if chunks else 0
+        req_sampling = {**(sampling or {}), ENVBANK_ID_KEY: bid} if bid else (sampling or {})
         if text is not None:
             clip = " clip=1" if text.clip else ""
-            payload = (f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
+            payload = (f"GENT {int(max_new)}{self.sampling_keys(req_sampling)}{clip} "
                        f"{text.nbytes}{text.header_words()}\n{text.text}")
         else:
-            head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-                f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+            head = f"GENI {int(max_new)}{self.sampling_keys(req_sampling)} {embeddings}" if embeddings else \
+                f"GEN {int(max_new)}{self.sampling_keys(req_sampling)}"
             cached = getattr(ids, "geni_str", None)
             id_text = cached if isinstance(cached, str) else ",".join(str(int(t)) for t in ids)
             payload = f"{head} {id_text}\n"
@@ -131,6 +135,8 @@ class EngineSolo:
                 proc.stdin.write(payload)
                 proc.stdin.flush()
         except (OSError, ValueError, AttributeError):    # the pipe is gone: the engine died
+            if bid:
+                self._free_envbank(run, bid)
             raise self._died() from None
         if stamps is not None:                            # the engine reads the prompt from here on
             stamps.setdefault("admitted", time.time())
@@ -273,6 +279,8 @@ class EngineSolo:
             self._end_read()
             detach_cancel()
             detach_stop()
+            if bid:
+                self._free_envbank(run, bid)
             if not done and self._run is run:             # consumer left early: STOP and drain to DONE
                 if self.can_stop:
                     try:

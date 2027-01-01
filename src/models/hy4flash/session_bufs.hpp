@@ -168,6 +168,7 @@ struct Scratch {
     const float** h_rowptr = nullptr;
     void* h_plan = nullptr;
     uint8_t* bga2_gate = nullptr;
+    int running_slots = 1;   // active slots in the current round (round_begin)
     ~Scratch() {
         const core::OnDevice on(device);
         for (cudaGraphExec_t& g : gbx)

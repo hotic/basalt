@@ -4,6 +4,7 @@
 #include "prefix_anchor.hpp"
 #include "state.hpp"
 
+#include <memory>
 #include <span>
 
 namespace basalt::program::serve {
@@ -61,6 +62,8 @@ protected:
     bool decode_adapter_on{};      ///< true while req_adapter is active on the session for decode
     std::optional<ConvCheckpoint> neutral_snap{};   ///< neutral prompt snapshot at n - 1 for decode-only restore
     int req_bga2{-1};
+    uint64_t req_envbank{};
+    std::shared_ptr<const basalt::spec::CandidateBank> req_bank{};
     float req_relax{};
     int req_ppl{};
     int req_ppl_t{};

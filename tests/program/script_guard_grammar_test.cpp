@@ -214,6 +214,7 @@ struct SoloTestRequest final : Request {
         }
         bool window_held() const { return true; }
         bool is_tree_draft() const { return false; }
+        bool is_wide_hybrid() const { return false; }
         int max_window() const { return 8; }
         int64_t most_rows() const { return 8; }
         int grammar_extend_limit(int, bool, int) const { return 0; }

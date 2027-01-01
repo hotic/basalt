@@ -1,6 +1,7 @@
 """A batched run: several requests decoded together in the engine's slots."""
 from __future__ import annotations
 from serve.api.bga2 import REQUEST_KEY as BGA2_KEY
+from serve.envdraft_bank import ENVBANK_ID_KEY, ENVBANK_KEY
 
 import queue
 import time
@@ -75,6 +76,8 @@ class EngineBatch:
         if permit is None:
             return
         held = None
+        env_run = None
+        env_bid = 0
         try:
             held, n = self._begin_prefix(ids, embeddings, sampling, session, pin_session,
                                          expected_gen=self.prompt_permits[permit])
@@ -84,9 +87,16 @@ class EngineBatch:
                 yield None
             if not (yield from self._wait_prefix(held.get("flight"), cancel)):
                 return
-            yield from self._generate_batched(ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
+            chunks = (sampling or {}).get(ENVBANK_KEY)
+            if chunks:
+                env_run = self._run
+                env_bid = self._send_envbank(env_run, chunks)
+            req_sampling = {**(sampling or {}), ENVBANK_ID_KEY: env_bid} if env_bid else sampling
+            yield from self._generate_batched(ids, held, n, max_new, req_sampling, cancel, embeddings, session, stop_soon,
                                               pin_session=pin_session, stamps=stamps)
         finally:
+            if env_bid:
+                self._free_envbank(env_run, env_bid)
             try:
                 if held is not None:
                     self._prefix_release(held)

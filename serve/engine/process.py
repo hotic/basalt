@@ -81,6 +81,7 @@ from functools import cached_property, partial
 from pathlib import Path
 
 from serve.api.bga2 import REQUEST_KEY as BGA2_KEY
+from serve.envdraft_bank import ENVBANK_ID_KEY, format_envbank_wire
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY, engine_key as grammar_key, gprompt_key
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, engine_key as bias_key
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, engine_key as logprobs_key
@@ -191,6 +192,8 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
         self.sleep_lock = threading.RLock()
         self._gpu_retry: tuple[float, str] | None = None
         self._slot_drafts_lock = threading.Lock()
+        self._envbank_seq = 0
+        self._envbank_lock = threading.Lock()
         self.gen = 0
         self.starting = self.loading = False
         self.waiting = 0                            # requests waiting for ctl
@@ -750,8 +753,10 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
         rk = f" reply={int(reply)}" if _number(reply) and int(reply) > 0 else ""   # the ids past it are the reply so far
         sf_mode = sampling.get("script_filter")
         sfk = f" script_filter={sf_mode}" if sf_mode in ("off", "auto", "ban-cjk", "ban-latin") else ""
+        eb = sampling.get(ENVBANK_ID_KEY)
+        ebk = f" envbank={eb}" if type(eb) is int and eb > 0 else ""
         out = keys + ProcessEngine.bga2_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
-            + gram + gp + rk + sfk + logprobs_key(sampling.get(LOGPROBS_KEY))
+            + gram + gp + rk + sfk + ebk + logprobs_key(sampling.get(LOGPROBS_KEY))
         if "\r" in out or "\n" in out or "\0" in out:
             raise ValueError("engine sampling keys must not contain line breaks or NUL bytes")
         return out
@@ -761,6 +766,46 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
         """Per-request BGA2 gate override forwarded to the engine (0 or 1); absent when not set."""
         v = sampling.get(BGA2_KEY)
         return f" bga2={v}" if type(v) is int and v in (0, 1) else ""
+
+    def _send_envbank(self, run, chunks) -> int:
+        """Send an ENVBANK frame to `run` when supported and return its non-zero bank id, else 0."""
+        if not chunks or run is None or run.info.get("envbank") != 1:
+            return 0
+        lock = getattr(self, "_envbank_lock", None)
+        if lock is None:
+            self._envbank_seq = getattr(self, "_envbank_seq", 0) + 1
+            bid = self._envbank_seq
+        else:
+            with lock:
+                self._envbank_seq += 1
+                bid = self._envbank_seq
+        wire = format_envbank_wire(bid, chunks)
+        if not wire:
+            return 0
+        proc = run.proc
+        if proc is None or getattr(proc, "stdin", None) is None:
+            return 0
+        try:
+            with run.wlock:
+                proc.stdin.write(wire.decode("utf-8"))
+                proc.stdin.flush()
+        except (OSError, ValueError, AttributeError):
+            return 0
+        return bid
+
+    def _free_envbank(self, run, bid: int) -> None:
+        """Release a previously sent EnvDraft bank id on `run`."""
+        if not bid or run is None:
+            return
+        proc = run.proc
+        if proc is None or getattr(proc, "stdin", None) is None:
+            return
+        try:
+            with run.wlock:
+                proc.stdin.write(f"ENVFREE {int(bid)}\n")
+                proc.stdin.flush()
+        except (OSError, ValueError, AttributeError):
+            pass
 
     def _silent(self, what: str, run: EngineRun) -> EngineSilent:
         """Kill an engine that lost step with the server so the next request restarts it."""

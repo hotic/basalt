@@ -12,9 +12,13 @@ namespace {
 // The shape of a round's cost by window size, relative to one token, used only below the smallest measured size or
 // while a single size is measured (two measured sizes give the cost of a row; measured round times replace both).
 // `kShape` sits on the CPU-spilled MoE curve; `kResidentRow` is the flatter Tensor Core slope when all weights stay on card.
-constexpr double kShape[] = {0.0,  1.0,  1.35, 1.7,  2.05, 2.45, 2.85, 3.25, 3.6,  3.95, 4.3,
-                             4.65, 5.0,  5.35, 5.7,  6.05, 6.4,  6.75, 7.1,  7.45, 7.8,  8.15,
-                             8.5,  8.85, 9.2,  9.55, 9.9,  10.25, 10.6, 10.95, 11.3, 11.65, 12.0};
+constexpr double kShape[] = {
+    0.0,   1.0,   1.35,  1.7,   2.05,  2.45,  2.85,  3.25,  3.6,   3.95,  4.3,   4.65,  5.0,
+    5.35,  5.7,   6.05,  6.4,   6.75,  7.1,   7.45,  7.8,   8.15,  8.5,   8.85,  9.2,   9.55,
+    9.9,   10.25, 10.6,  10.95, 11.3,  11.65, 12.0,  12.35, 12.7,  13.05, 13.4,  13.75, 14.1,
+    14.45, 14.8,  15.15, 15.5,  15.85, 16.2,  16.55, 16.9,  17.25, 17.6,  17.95, 18.3,  18.65,
+    19.0,  19.35, 19.7,  20.05, 20.4,  20.75, 21.1,  21.45, 21.8,  22.15, 22.5,  22.85, 23.2,
+};
 static_assert(sizeof(kShape) / sizeof(kShape[0]) == DraftPolicy::kMaxT + 1, "kShape must cover 0..kMaxT");
 constexpr double kResidentRow = 0.14;
 // A round's cost is scale x base(size): the scale follows every round fast (the context grows, the tiers move, a

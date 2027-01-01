@@ -653,12 +653,6 @@ bool SessionRuntime::batch_running() const {
     return false;
 }
 
-/// --draft-log FILE, opened once.
-FILE* SessionRuntime::draft_log() {
-    static FILE* const f = basalt::platform::open_file_utf8(basalt::core::diagnostic_names().draft_log, "a");
-    return f;
-}
-
 // one reply line per command: the model's own when it writes one, else the short line
 bool SessionRuntime::model_reply(long long reserve, int64_t slots, std::string* reply) {
     std::string own = session().take_vram_line();

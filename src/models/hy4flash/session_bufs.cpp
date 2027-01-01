@@ -22,7 +22,7 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
     for (int l = 0; l < g_.n_layers; ++l) attw = std::max(attw, mla_attend_work_bytes(g_.heads[(size_t) l], max_cells(l), kMaxWindow));
     sc.attw = alloc(attw, ok);
     if (ok) cudaMemset(sc.attw, 0, attw);
-    sc.q8 = alloc(std::max<size_t>(bk::native_q8_1_bytes(16384, kMaxWindow), 1 << 16), ok);
+    sc.q8 = alloc(std::max<size_t>(bk::native_q8_1_bytes(16384, 16), 1 << 16), ok);
     const int rows = m_.batch_rows();
     sc.xq_n = alloc(bk::native_q8_1_bytes(g_.n_embd, rows), ok);
     sc.ex_xq = alloc(bk::native_q8_1_bytes(g_.n_latent, rows), ok);

@@ -680,6 +680,113 @@ void unit_tests() {
         check(SuffixDrafter::lookup_adopt_allowed(0, 0, -1, false, true),
               "no neural drafts allows lookup");
     }
+    {   // CandidateBank: 3-gram tie-break, 8-gram collision resistance, kSep isolation, 2-gram starts_
+        using CB = basalt::spec::CandidateBank;
+        std::vector<std::pair<std::vector<int32_t>, bool>> chunks;
+        // Chunk 0 (older): 8-gram source that will be buried under 10 trigram collisions
+        chunks.push_back({{100, 101, 102, 103, 104, 105, 106, 107, 500, 501, 502}, false});
+        // Chunks 1..10: 10 newer chunks sharing the final trigram (105, 106, 107) with different continuations
+        for (int i = 0; i < 10; ++i)
+            chunks.push_back({{900 + i, 105, 106, 107, 600 + i, 700 + i}, false});
+        // Chunk 11: non-tool envelope starting with (800, 801) - must NOT create a 2-gram anchor
+        chunks.push_back({{800, 801, 802, 803, 804}, false});
+        // Chunk 12 & 13: two tool envelopes starting with (810, 811) - newest (Chunk 13) wins
+        chunks.push_back({{810, 811, 820, 821, 822}, true});
+        chunks.push_back({{810, 811, 830, 831, 832}, true});
+
+        const auto bank = CB::build(chunks);
+        check(bank != nullptr && !bank->tokens.empty(), "CandidateBank::build produces non-empty bank");
+
+        int32_t out[16] = {};
+        int m = 0;
+        // 8-gram beats 10 newer trigram collisions
+        const std::vector<int32_t> q8 = {100, 101, 102, 103, 104, 105, 106, 107};
+        int k = bank->lookup([&](size_t i) { return q8[i]; }, q8.size(), 3, 32, 8, out, &m);
+        check(k == 3 && m == 8 && out[0] == 500 && out[1] == 501 && out[2] == 502,
+              "CandidateBank 8-gram survives > WAYS trigram collisions");
+
+        // 3-gram tie prefers newest chunk (i=9 -> 609, 709) and stops at kSep
+        const std::vector<int32_t> q3 = {105, 106, 107};
+        k = bank->lookup([&](size_t i) { return q3[i]; }, q3.size(), 3, 32, 8, out, &m);
+        check(k == 2 && m == 3 && out[0] == 609 && out[1] == 709,
+              "CandidateBank 3-gram prefers newest chunk and stops at kSep");
+
+        // Cross-chunk sequence never matches across kSep
+        const std::vector<int32_t> qx = {501, 502, 900, 105};
+        k = bank->lookup([&](size_t i) { return qx[i]; }, qx.size(), 3, 32, 8, out, &m);
+        check(k == 0 && m == 0, "CandidateBank never matches across kSep chunk boundary");
+
+        // Non-tool 2-gram prefix does not trigger starts_
+        const std::vector<int32_t> qnt = {42, 800, 801};
+        k = bank->lookup([&](size_t i) { return qnt[i]; }, qnt.size(), 3, 32, 8, out, &m);
+        check(k == 0 && m == 0, "non-tool chunk creates no 2-gram StartAnchor");
+
+        // Tool envelope 2-gram anchor fires newest-first when no >=3 match exists
+        const std::vector<int32_t> qtl = {42, 810, 811};
+        k = bank->lookup([&](size_t i) { return qtl[i]; }, qtl.size(), 3, 32, 8, out, &m);
+        check(k == 3 && m == 2 && out[0] == 830 && out[1] == 831 && out[2] == 832,
+              "tool envelope 2-gram StartAnchor proposes newest continuation with match=2");
+
+        // SuffixDrafter cursor lock, advance, mismatch drop, propose_after, non-pollution, reset/sync_and_append preservation
+        basalt::spec::SharedHistory sh(256);
+        SuffixDrafter d(3, 32, 4096);
+        d.attach_shared(&sh);
+        d.attach_bank(bank);
+        const std::vector<int32_t> pfx = {1, 2, 810, 811};
+        d.append(pfx.data(), pfx.size());
+        check(d.size() == 4 && sh.four_size() == 0, "attaching bank does not pollute hist_ or SharedHistory");
+        k = d.propose(8, out);
+        check(k == 3 && d.last_match() == 2 && out[0] == 830 && out[2] == 832,
+              "SuffixDrafter proposes from CandidateBank 2-gram anchor");
+        // Hypothetical advance via propose_after without mutating cursor
+        const int32_t hyp[1] = {830};
+        int pa_m = 0;
+        k = d.propose_after(hyp, 1, 8, out, &pa_m);
+        check(k == 2 && pa_m == 3 && out[0] == 831 && out[1] == 832,
+              "propose_after advances bank cursor hypothetically without mutating state");
+        // Real accept advances bank cursor
+        d.append(830);
+        k = d.propose(8, out);
+        check(k == 2 && d.last_match() == 3 && out[0] == 831 && out[1] == 832,
+              "append advances locked bank cursor");
+        // Mismatch drops bank cursor and re-searches
+        d.append(9999);
+        k = d.propose(8, out);
+        check(k == 0 && d.last_match() == 0, "mismatch drops bank cursor cleanly");
+
+        // Hybrid tail via propose_after into bank (neural drafts enter bank 8-gram)
+        const int32_t neural[8] = {100, 101, 102, 103, 104, 105, 106, 107};
+        k = d.propose_after(neural, 8, 8, out, &pa_m);
+        check(k == 3 && pa_m == 8 && out[0] == 500 && out[2] == 502,
+              "propose_after finds fresh bank 8-gram match after neural drafts");
+
+        // reset() preserves bank_ while clearing cursor
+        d.reset();
+        d.append(pfx.data(), pfx.size());
+        k = d.propose(8, out);
+        check(k == 3 && out[0] == 830, "reset() preserves attached bank_");
+
+        // sync_and_append with prepared index preserves this->bank_
+        SuffixDrafter prepared(3, 32, 4096);
+        const std::vector<int32_t> base = {1, 2, 810};
+        prepared.append(base.data(), base.size());
+        prepared.append(811);
+        SuffixDrafter dst(3, 32, 4096);
+        dst.attach_bank(bank);
+        const bool reused = dst.sync_and_append(base.data(), base.size(), 811, &prepared);
+        check(reused, "sync_and_append reuses prepared index");
+        k = dst.propose(8, out);
+        check(k == 3 && out[0] == 830, "sync_and_append preserves attached bank_");
+
+        // max_tokens budget keeps newest chunks
+        const auto small = CB::build({{{1, 2, 3, 4, 5}, false}, {{10, 11, 12, 13, 14}, false}}, 6);
+        const std::vector<int32_t> qold = {1, 2, 3};
+        const std::vector<int32_t> qnew = {10, 11, 12};
+        check(small->lookup([&](size_t i) { return qold[i]; }, 3, 3, 32, 4, out, &m) == 0,
+              "max_tokens budget evicts oldest chunks");
+        check(small->lookup([&](size_t i) { return qnew[i]; }, 3, 3, 32, 4, out, &m) == 2 && out[0] == 13,
+              "max_tokens budget retains newest chunks");
+    }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
 }  // namespace

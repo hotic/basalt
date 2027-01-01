@@ -153,6 +153,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     const int h = v.head[i];
     const size_t V = (size_t) g_.n_vocab;
     if (!lead->pipe_counted_) turn_count(r.n_tokens);
+    last_wide_logits_ = false;
     last_rows_ = h;
     if (h == 0) return;
     // logits_ is the head card's product (cs_[head] in a split): queue the copies there, on the batch's stream,

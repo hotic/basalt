@@ -67,7 +67,7 @@ bool Session::run_rows_impl(const int32_t* tokens, int R, int64_t pos0, int head
 }
 
 bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows, std::string& err) {
-    if (tier_) tier_->begin_token(bsegs_.empty() ? std::min(R, kMaxWindow) : R);
+    if (tier_) tier_->begin_token((!bsegs_.empty() || wide_bufs_) ? R : std::min(R, kMaxWindow));
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the rows' first router
     struct Drain {
         Session* s;
@@ -107,7 +107,7 @@ bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows
         if (!engram(l, pos0, R, tokens, err)) return false;
         if (diag(l) && !g_.swa.empty() && l >= 1) dump("engram_out-" + std::to_string(l), X_, (int64_t) R * 4 * E);
         if (graphs_ && l >= g_.n_dense) {
-            if (!(bsegs_.empty() ? layer_replayed(l, pos0, R, hc, err) : layer_batched(l, pos0, R, hc, err))) return false;
+            if (!((bsegs_.empty() && !wide_bufs_) ? layer_replayed(l, pos0, R, hc, err) : layer_batched(l, pos0, R, hc, err))) return false;
             continue;
         }
         bk::hc_mixes_plain(X_, F(l, "hc_attn_fn.weight"), F(l, "hc_attn_scale.weight"), F(l, "hc_attn_base.weight"), R, 8, hc, hcws_, coef_, stream_);
@@ -172,6 +172,7 @@ bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows
             dump("result_norm", fin, (int64_t) head_rows * E);
             dump("result_output", bt_logits_, (int64_t) head_rows * g_.n_vocab);
         }
+        last_wide_logits_ = wide_bufs_;
         last_rows_ = head_rows;
     }
     const cudaError_t ce = cudaGetLastError();
@@ -294,6 +295,7 @@ bool Session::run_body_stage1(const int32_t* tokens, int R, int64_t pos0, int he
             sg.s->dfly_.hidden(sg.rows - sg.head, sg.head, fin + (size_t) (sg.row0 + sg.rows - sg.head) * E, stream_);
         const DevTensor* head = m_.tensor("output.weight");
         gemm(head, fin, bt_logits_, E, g_.n_vocab, head_rows);
+        last_wide_logits_ = wide_bufs_;
         last_rows_ = head_rows;
     }
     const cudaError_t ce = cudaGetLastError();
@@ -386,7 +388,7 @@ bool Session::hand_off(int R, int64_t pos0, std::string& err) {
     // the pinned staging re-written per chunk - so drain it here. With balanced cards it waits nothing: card 1 had
     // all of card 0's stage to finish; with a slow card 1 it waits the imbalance, which no queueing can hide.
     if (cudaStreamSynchronize(stream_) != cudaSuccess) { err = "the hand-off in failed"; return false; }
-    if (tier_) tier_->begin_token(bsegs_.empty() ? std::min(R, kMaxWindow) : R);   // card 1's tier sees the chunk like card 0's
+    if (tier_) tier_->begin_token((!bsegs_.empty() || wide_bufs_) ? R : std::min(R, kMaxWindow));   // card 1's tier sees the chunk like card 0's
     if (lossy_) lossy_->publish_held(stream_);
     if (graphs_) {   // the window's first position, for its graphs' row spans (sliding-window layers)
         *pos_h_ = (int32_t) pos0;

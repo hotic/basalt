@@ -57,26 +57,49 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     lossy_ = tier_ && tier_->route_lossy() ? tier_.get() : nullptr;
     if (split_)   // card 1's layers use its own tier's routing: staged while it is not the active card
         cs_[1].lossy = cs_[1].tier && cs_[1].tier->route_lossy() ? cs_[1].tier.get() : nullptr;
+    auto restore_dec = [&] {
+        if (!wide_bufs_) return;
+        wide_bufs_ = false;
+        for (int c = 0; c < (split_ ? 2 : 1); ++c) {
+            set_card(c);
+            if (!big_.rows && sc_) use(sc_->dec);
+        }
+    };
+    struct WideGuard {
+        decltype(restore_dec)& fn;
+        ~WideGuard() { fn(); }
+    } wide_guard{restore_dec};
     set_card(m_.head_card());   // the drafter runs there
     dfly_.begin_window(r.pos);   // DFLY HOOK
-    for (int t0 = 0; t0 < r.n_tokens; t0 += kMaxWindow) {
-        const int n = std::min(kMaxWindow, r.n_tokens - t0);
+    const bool can_wide = r.n_tokens > kMaxWindow && m_.batch_rows() >= 16 && (!sc_ || sc_->running_slots <= 1);
+    const int step = can_wide ? std::min(16, m_.batch_rows()) : kMaxWindow;
+    for (int t0 = 0; t0 < r.n_tokens; t0 += step) {
+        const int n = std::min(step, r.n_tokens - t0);
+        if (n > kMaxWindow) {
+            if (!wide_bufs_ && !use_wide(n, err)) return {model::Status::Error, "hy4flash: " + err};
+        } else if (wide_bufs_) {
+            if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "hy4flash: the window failed"};
+            restore_dec();
+            set_card(m_.head_card());
+        }
         dfly_.run(t0);   // DFLY HOOK
         const bool last = t0 + n == r.n_tokens;
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
-        graphs_ = use_graphs_ && m_.diag_dump().empty() && !rope_on_ && n <= kMaxWindow && n <= arows_;
-        upload_bga2_gate_solo(n);
+        graphs_ = use_graphs_ && m_.diag_dump().empty() && !rope_on_ && n <= arows_;
+        upload_bga2_gate_solo(wide_bufs_ ? bucket(n) : n);
         const bool ran = run_rows(r.tokens + t0, n, r.pos + t0, head, err);
         graphs_ = false;
         if (!ran) return {model::Status::Error, "hy4flash: " + err};   // run_rows leaves the session on the head card
+        if (head > 0) last_wide_logits_ = wide_bufs_;
         dfly_.run(-1);   // DFLY HOOK
         if (!want) continue;
         if (!pick(r, t0, head, err)) return {model::Status::Error, "hy4flash: " + err};
         if (r.row_tokens)
             for (int i = 0; i < n; ++i) r.row_tokens[t0 + i] = picks_[(size_t) i];
         if (last && r.next_token) *r.next_token = picks_[(size_t) head - 1];
-        if (last && r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, stream_);
+        if (last && r.logits)
+            cudaMemcpyAsync(r.logits, active_logits() + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, stream_);
     }
     if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "hy4flash: the window failed"};
     if (split_ && card_ != 0) cudaStreamSynchronize(cs_[0].stream);   // card 0's tail (idle by now) before the next call
@@ -117,7 +140,7 @@ model::Result Session::copy_logits(int row, float* out) {
     const core::OnDevice on(m_.device());
     if (row < 0 || row >= last_rows_) return {model::Status::Error, "hy4flash: the session keeps the last window's logits only"};
     ToCard head(*this, m_.head_card());
-    basalt::core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost);
+    basalt::core::device_copy(out, active_logits() + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost);
     return {};
 }
 
@@ -125,9 +148,13 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
     const core::OnDevice on(m_.device());
     if (row0 < 0 || n < 1 || row0 + n > last_rows_) return {model::Status::Error, "hy4flash: the session keeps the last window's logits only"};
     ToCard head(*this, m_.head_card());
-    float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, (int) g_.n_vocab);
-    if (draws_.logprobs(head_rows(), row0, n, picks, top, lp_, d_out, pick_ + 16, out) != core::HeadDraws::Logprobs::ok)
-        return {model::Status::Error, "hy4flash: logprobs failed"};
+    for (int off = 0; off < n; off += kMaxWindow) {
+        const int cnt = std::min(kMaxWindow, n - off);
+        float* d_out = lp_ + bk::row_logprobs_scratch_floats(cnt, (int) g_.n_vocab);
+        if (draws_.logprobs(head_rows(), row0 + off, cnt, picks + off, top, lp_, d_out, pick_ + 16,
+                            out + (size_t) off * bk::kLogprobStride) != core::HeadDraws::Logprobs::ok)
+            return {model::Status::Error, "hy4flash: logprobs failed"};
+    }
     return {};
 }
 
@@ -176,7 +203,7 @@ bool Session::draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t
     sp.logit_bias = draws_.bias();
     history_len_ = r.history != nullptr ? r.history_len : 0;
     if (history_len_ > 0) {   // the penalties' history of each row of the window
-        const size_t n = (size_t) kMaxWindow * history_len_;
+        const size_t n = (size_t) std::max(kMaxWindow, rows) * history_len_;
         if (d_hist_len_ < n) {
             if (d_hist_) {
                 core::window_sync::host_sync(st);   // inside the window: freeing the history ends its queued draws
@@ -202,7 +229,7 @@ bool Session::draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t
         return false;
     }
     sampling_ = sp;
-    bk::sample_tokens(logits_, rows, (int) g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
+    bk::sample_tokens(active_logits(), rows, (int) g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
     return cudaGetLastError() == cudaSuccess || (err = "the draw failed", false);
 }
 

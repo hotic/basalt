@@ -1,4 +1,9 @@
 #include "serving_session_fixture.hpp"
+#include "basalt/core/diag_names.hpp"
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <tuple>
 
 using namespace serving_session_test;
 
@@ -141,10 +146,91 @@ void serving_session_greedy_lookup() {
         check(script_w >= 2 && script_w <= 3,
               "script-filtered lookup stays within max_lookup_window()");
         const int grammar_w = run_case(batch_mode, R"(temperature=0 grammar={"kind":"json_schema","schema":{"type":"string"}})");
-        check(grammar_w >= 2 && grammar_w <= 3,
-              "grammar-constrained lookup stays within max_lookup_window()");
+        check(grammar_w == 16,
+              "grammar-constrained greedy lookup reaches max_greedy_lookup_window() when grammar accepts");
+        const int grammar_sampled_w = run_case(batch_mode, R"(temperature=0.6 grammar={"kind":"json_schema","schema":{"type":"string"}})");
+        check(grammar_sampled_w >= 2 && grammar_sampled_w <= 3,
+              "grammar-constrained sampled lookup stays within max_lookup_window()");
         const int limited_w = run_case(batch_mode, "temperature=0", /*limit_from=*/1);
         check(limited_w >= 2 && limited_w <= 3,
               "window_limit() clamps wide greedy lookup back to max_window()");
+
+        // Grammar-verified replaces_launch: skip GPU drafter when grammar accepts all proposals on a >=16-token match,
+        // and refuse to skip when grammar prunes the suffix continuation below fill_tokens. Also verify draft_log hygiene.
+        auto run_skip_case = [&](bool allow_suffix_skip) {
+            const std::filesystem::path log_file =
+                std::filesystem::temp_directory_path() /
+                ("basalt_serving_session_draft_" + std::string(batch_mode ? "batch_" : "solo_") +
+                 (allow_suffix_skip ? "skip.log" : "noskip.log"));
+            const std::string log_path = log_file.string();
+            std::remove(log_path.c_str());
+            const std::string prev_log = basalt::core::diagnostic_names().draft_log;
+            basalt::core::diagnostic_names().draft_log = log_path;
+            auto fixture = setup(batch_mode);
+            fixture->options.eos_ids = {0};
+            auto& rt = *fixture->runtime;
+            auto* s = fixture->sessions[0];
+            s->max_win = 4;
+            s->max_lookup = 4;
+            s->max_greedy_lookup = 16;
+            s->draft_enabled = true;
+            rt.policy.emplace(16, 0.03, false);
+            rt.bpolicy.emplace(16, 0.03, false);
+            std::string prompt = "1,2,3,4,5,6,7,8,9,2,3,4,5,6,7,8,9";
+            if (allow_suffix_skip) {
+                prompt += ",2,3,4,5,6,7,8,9,2,3,4,5,6,7,8,9,10";
+                s->next_token = [](int64_t pos) -> int32_t {
+                    if (pos == 33) return 1;
+                    return 2 + (int32_t) ((pos - 34) % 8);
+                };
+            } else {
+                // Prompt has 16-token match followed by closing quote then illegal 'x' (10): grammar keeps only 1 < 3.
+                prompt += ",1,10,10,10,10,10";
+                s->next_token = [](int64_t pos) -> int32_t {
+                    if (pos == 22) return 1;
+                    if (pos < 39) return 2 + (int32_t) ((pos - 23) % 8);
+                    if (pos == 39) return 2;
+                    if (pos == 40) return 1;
+                    return 0;
+                };
+            }
+            const std::string prefix = batch_mode ? "BGEN 0 48 " : "GEN 48 ";
+            const std::string cmd =
+                prefix + R"(temperature=0 grammar={"kind":"json_schema","schema":{"type":"string"}} )" + prompt;
+            {
+                std::lock_guard<std::mutex> lock(rt.in_mu);
+                rt.in_lines.push_back(cmd);
+            }
+            check(rt.dispatch() == Flow::next, "grammar skip case dispatches cleanly");
+            if (batch_mode) {
+                int rounds = 0;
+                while (rt.batch_running() && ++rounds <= 64)
+                    check(rt.next_batch_window(), "batch grammar skip rounds complete");
+                check(!rt.batch_running(), "batch grammar skip slot finishes within bounded rounds");
+            }
+            basalt::core::diagnostic_names().draft_log = prev_log;
+            rt.draft_log();   // release open FILE* before reading/removing on Windows
+            int k_lines = 0;
+            bool malformed = false;
+            {
+                std::ifstream lf(log_file);
+                std::string ln;
+                while (std::getline(lf, ln)) {
+                    if (ln.rfind("K ", 0) == 0) ++k_lines;
+                    if (ln.find("R temp=", 1) != std::string::npos) malformed = true;
+                }
+            }
+            std::remove(log_path.c_str());
+            check(!malformed, "draft_log lines are cleanly newline-delimited across solo and batch paths");
+            return std::tuple<int, int, int>{s->draft_launches, s->decode_windows, k_lines};
+        };
+        const auto [skip_launches, skip_windows, skip_k] = run_skip_case(true);
+        const int skip_no_skip_expected = skip_windows - (batch_mode ? 2 : 1);
+        check(skip_windows >= 3 && skip_k >= 1 && skip_launches == skip_no_skip_expected - skip_k,
+              "grammar-verified replaces_launch skips drafter launches on long legal suffix matches");
+        const auto [noskip_launches, noskip_windows, noskip_k] = run_skip_case(false);
+        const int noskip_expected = noskip_windows - (batch_mode ? 2 : 1);
+        check(noskip_windows >= 3 && noskip_k == 0 && noskip_launches == noskip_expected,
+              "grammar-verified replaces_launch keeps drafter launches when grammar prunes suffix below fill_tokens");
     }
 }

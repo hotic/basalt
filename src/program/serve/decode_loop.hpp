@@ -78,8 +78,11 @@ Flow Request::decode_loop(B& b) {
         if constexpr (kSpec) {
             if (gguard != nullptr && gguard->on() && !first_window && ppl == nullptr && !b.window_held() &&
                 !(b.is_tree_draft() && !from_sfx)) {
-                // a copy wider than the drafter's window keeps its own rows: every token the grammar takes stays in it
-                const int width = from_sfx && T > b.max_window() ? std::min(T, b.max_lookup_window()) : b.max_window();
+                // a copy or greedy wide hybrid tail wider than the drafter's window keeps its own rows: every token the grammar takes stays in it
+                const int max_lk = (req_sp.greedy || req_temperature <= 0.0f)
+                                       ? std::max(b.max_lookup_window(), b.max_greedy_lookup_window())
+                                       : b.max_lookup_window();
+                const int width = (from_sfx || b.is_wide_hybrid()) && T > b.max_window() ? std::min(T, max_lk) : b.max_window();
                 const int most = (int) std::min<int64_t>({(int64_t) width, b.most_rows(), runtime_.o.max_context - p});
                 if (most >= 2) {
                     const int n_in = T - 1;

@@ -140,8 +140,10 @@ void Session::gemm(const DevTensor* w, const float* x, float* y, int n_in, int n
         }
         return;
     }
-    for (int c0 = 0; c0 < R; c0 += kMaxWindow) {
-        const int nc = std::min(kMaxWindow, R - c0);
+    // Wide decode windows run single-pass 16-col q8_planes (0-ULP exact); non-q8_planes (e.g. LM head) stay 8-col.
+    const int step = (wide_bufs_ && w->q8_planes && n_in <= 16384) ? 16 : kMaxWindow;
+    for (int c0 = 0; c0 < R; c0 += step) {
+        const int nc = std::min(step, R - c0);
         bk::native_quantize_q8_1(x + (size_t) c0 * n_in, q8_, n_in, nc, stream_);
         if (w->q8_planes) q8p_mmvq(w, q8_, y + (size_t) c0 * n_out, n_in, n_out, nc);
         else bk::native_mmvq(w->type, w->ptr, q8_, y + (size_t) c0 * n_out, n_in, n_out, nc, stream_);

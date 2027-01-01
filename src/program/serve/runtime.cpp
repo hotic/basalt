@@ -8,11 +8,73 @@
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/process.hpp"
 
+#include <atomic>
+#include <cstdio>
+#include <mutex>
 #include <new>
+#include <string_view>
 #include <system_error>
 #include <tuple>
 
 namespace basalt::program::serve {
+namespace {
+
+struct DraftLogHandle {
+    std::mutex mu;
+    std::atomic<bool> open{false};
+    std::string path;
+    FILE* file = nullptr;
+
+    ~DraftLogHandle() {
+        if (file != nullptr) std::fclose(file);
+    }
+
+    FILE* ensure_locked(const std::string& want) {
+        if (want.empty()) {
+            if (file != nullptr) {
+                std::fclose(file);
+                file = nullptr;
+                path.clear();
+            }
+            open.store(false, std::memory_order_relaxed);
+            return nullptr;
+        }
+        if (file == nullptr || path != want) {
+            if (file != nullptr) std::fclose(file);
+            file = basalt::platform::open_file_utf8(want, "a");
+            path = file != nullptr ? want : std::string();
+            open.store(file != nullptr, std::memory_order_relaxed);
+        }
+        return file;
+    }
+};
+
+DraftLogHandle& draft_log_handle() {
+    static DraftLogHandle h;
+    return h;
+}
+
+}  // namespace
+
+FILE* Runtime::draft_log() {
+    const std::string& want = basalt::core::diagnostic_names().draft_log;
+    auto& h = draft_log_handle();
+    if (want.empty() && !h.open.load(std::memory_order_relaxed)) return nullptr;
+    std::lock_guard<std::mutex> lk(h.mu);
+    return h.ensure_locked(want);
+}
+
+void Runtime::write_draft_log(std::string_view text) {
+    if (text.empty()) return;
+    const std::string& want = basalt::core::diagnostic_names().draft_log;
+    auto& h = draft_log_handle();
+    if (want.empty() && !h.open.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lk(h.mu);
+    if (FILE* const f = h.ensure_locked(want)) {
+        std::fwrite(text.data(), 1, text.size(), f);
+        std::fflush(f);
+    }
+}
 
 Runtime::~Runtime() {
     finish_park_prefault(false);

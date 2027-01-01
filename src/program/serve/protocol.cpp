@@ -9,6 +9,8 @@
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
 
+#include <cerrno>
+#include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include <string_view>
@@ -336,6 +338,17 @@ bool Runtime::try_next_line(std::string& out) {
     return true;
 }
 
+void Runtime::free_envbank(uint64_t id) {
+    std::lock_guard<std::mutex> lk(gent_mu);
+    envbanks.erase(id);
+}
+
+std::shared_ptr<const basalt::spec::CandidateBank> Runtime::get_envbank(uint64_t id) {
+    std::lock_guard<std::mutex> lk(gent_mu);
+    const auto it = envbanks.find(id);
+    return it != envbanks.end() ? it->second : nullptr;
+}
+
 int Runtime::init_protocol() {
 
     text_tokenizer_note = "this pack has no tokenizer tables this engine can read";
@@ -511,6 +524,73 @@ int Runtime::init_protocol() {
             line_out = head + " @" + std::to_string(seq);
             return true;
         };
+        // ENVBANK <id> <nbytes> chunks=<l0>:<s0>,<l1>:<s1>,... + nbytes of UTF-8: tokenize slices into an immutable
+        // CandidateBank keyed by <id>. Fire-and-forget (writes nothing to stdout). False: input ended inside payload.
+        auto take_envbank_cmd = [&](const std::string& head_line) -> bool {
+            std::vector<std::string> tk;
+            {
+                std::istringstream is(head_line);
+                for (std::string w; is >> w;) tk.push_back(w);
+            }
+            if (tk.size() < 3) return true;
+            char* id_end = nullptr;
+            errno = 0;
+            const unsigned long long id = std::strtoull(tk[1].c_str(), &id_end, 10);
+            if (id_end == tk[1].c_str() || *id_end != '\0' || errno != 0) return true;
+            char* nb_end = nullptr;
+            errno = 0;
+            const long long nbytes = std::strtoll(tk[2].c_str(), &nb_end, 10);
+            if (nb_end == tk[2].c_str() || *nb_end != '\0' || errno != 0 || nbytes < 0 || nbytes > (1LL << 20))
+                return true;
+            if (!fill_text((size_t) nbytes)) return false;
+            struct ConsumeFrame {
+                std::string& input;
+                size_t size;
+                ~ConsumeFrame() { input.erase(0, size); }
+            } frame{buf, (size_t) nbytes};
+            if (id == 0 || nbytes == 0 || !text_tokenizer_note.empty()) return true;
+            std::string chunks_text;
+            for (size_t i = 3; i < tk.size(); ++i)
+                if (tk[i].rfind("chunks=", 0) == 0) chunks_text = tk[i].substr(7);
+            if (chunks_text.empty()) return true;
+            std::vector<std::pair<size_t, bool>> specs;
+            size_t total_bytes = 0;
+            for (size_t pos = 0; pos < chunks_text.size();) {
+                char* e1 = nullptr;
+                errno = 0;
+                const unsigned long long clen = std::strtoull(chunks_text.c_str() + pos, &e1, 10);
+                if (e1 == chunks_text.c_str() + pos || *e1 != ':' || errno != 0) return true;
+                char* e2 = nullptr;
+                errno = 0;
+                const unsigned long long csp = std::strtoull(e1 + 1, &e2, 10);
+                if (e2 == e1 + 1 || errno != 0 || (*e2 != '\0' && *e2 != ',')) return true;
+                if (clen > (unsigned long long) nbytes - total_bytes) return true;
+                specs.push_back({(size_t) clen, csp != 0});
+                total_bytes += (size_t) clen;
+                pos = (size_t) (e2 - chunks_text.c_str());
+                if (pos < chunks_text.size() && chunks_text[pos] == ',') ++pos;
+            }
+            if (total_bytes != (size_t) nbytes) return true;
+            const std::string_view payload(buf.data(), frame.size);
+            std::vector<std::pair<std::vector<int32_t>, bool>> parsed_chunks;
+            parsed_chunks.reserve(specs.size());
+            size_t off = 0;
+            for (const auto& [clen, allow_sp] : specs) {
+                const std::string_view slice = payload.substr(off, clen);
+                off += clen;
+                if (clen == 0) continue;
+                std::vector<int32_t> tids;
+                std::string terr;
+                if (text_tokenizer.encode(slice, allow_sp, {}, {}, tids, terr) && !tids.empty())
+                    parsed_chunks.push_back({std::move(tids), allow_sp});
+            }
+            auto bank = basalt::spec::CandidateBank::build(parsed_chunks);
+            std::lock_guard<std::mutex> lk(gent_mu);
+            envbanks[(uint64_t) id] = std::move(bank);
+            constexpr size_t kEnvBanksMax = 64;
+            while (envbanks.size() > kEnvBanksMax) envbanks.erase(envbanks.begin());
+            return true;
+        };
         while (getline_fd(l)) {
             if (!l.empty() && l.back() == '\r') l.pop_back();
             if (l == "STOP") { stop_request(); continue; }
@@ -535,6 +615,15 @@ int Runtime::init_protocol() {
             }
             if (l.rfind("PFREE ", 0) == 0) {
                 prompt_free_input(l);
+                continue;
+            }
+            if (l.rfind("ENVFREE ", 0) == 0) {
+                const uint64_t id = std::strtoull(l.c_str() + 8, nullptr, 10);
+                if (id > 0) free_envbank(id);
+                continue;
+            }
+            if (l.rfind("ENVBANK ", 0) == 0) {
+                if (!take_envbank_cmd(l)) break;
                 continue;
             }
             if (l.rfind("GENT ", 0) == 0 || l.rfind("SGENT ", 0) == 0 || l.rfind("BGENT ", 0) == 0 ||
@@ -606,7 +695,10 @@ int Runtime::announce() {
         for (const int64_t id : o.eos_ids) ends += (ends.empty() ? "" : ",") + std::to_string((long long) id);
         std::printf("INFO eos_ids=%s\n", ends.c_str());
     }
-    if (text_tokenizer_note.empty()) std::printf("INFO text_prompt=1\n");
+    if (text_tokenizer_note.empty()) {
+        std::printf("INFO text_prompt=1\n");
+        std::printf("INFO envbank=1\n");
+    }
     {   // the build's commit, and the processors that share each L3 cache (the console's load per CCD)
         std::string l3;
         for (const std::vector<int>& g : basalt::platform::cpu_l3_groups()) {

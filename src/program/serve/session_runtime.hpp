@@ -256,7 +256,6 @@ public:
     int lookup_fill_cap() const { return sessions_[0]->lookup_fill_cap(); }
     basalt::spec::SharedHistory shared_history[2];   ///< [0]: stock/default, [1]: BGA isolated ring
     std::optional<basalt::spec::SuffixDrafter> sfx;
-    FILE* draft_log();
 private:
     bool model_reply(long long reserve, int64_t slots, std::string* reply);
     bool memory_reply(long long reserve, int64_t slots, std::string* reply);
@@ -306,6 +305,7 @@ public:
     void fill_drafts(int T, bool from_sfx);
     bool window_held() const { return false; }
     bool is_tree_draft() const { return n_draft_ > 0 && conf_[0] > 1.5f; }
+    bool is_wide_hybrid() const { return window_wide_hybrid_; }
     int grammar_extend_limit(int n_in, bool from_sfx, int sfx_match) const;
     // Sessions returning copy_drafts() == false are pruning-only under grammars by design (no forced appends).
     bool can_grammar_draft() const { return rt_.session().copy_drafts(); }
@@ -349,15 +349,26 @@ public:
         if (!will_draft && !(seed_slot && rt_.session().draft_on_admission())) return true;
         if (!rt_.policy->draft_next()) return true;   // drafting does not pay now: a plain round
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
-        // (the token test is the window's own room up to the drafter's fill cap: a lookup proposal never holds more
-        // than max_window() - 1 tokens, so a window of 8 skips on the 7 it can carry; above that the cap decides)
+        // Under a grammar, check_window_guards has already scanned outv[e0..a] whenever will_draft is true, so verify
+        // non-mutatingly with refine_drafts before deciding whether the grammar-legal prefix fills the window.
         if (rt_.sfx && ppl == nullptr && a >= e0) {
             int pre_match = 0;
             const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
-            if (rt_.sfx->replaces_launch(pre_match, pre_k, max_window(),
-                                         rt_.policy->lookup_rate(pre_match, sampled_copies()) >= 0.90, grammar_window)) {
+            int eff_k = pre_k;
+            bool block_by_grammar = grammar_window;
+            if (grammar_window && will_draft && gguard != nullptr && pre_k > 0 &&
+                pre_match >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER) {
+                const auto gr = gguard->refine_drafts(sbuf_.data(), pre_k, pre_k,
+                                                      /*allow_append=*/false, /*allow_extend=*/false, /*record_stats=*/false);
+                eff_k = gr.kept;
+                block_by_grammar = false;
+            }
+            if (rt_.sfx->replaces_launch(pre_match, eff_k, max_window(),
+                                         rt_.policy->lookup_rate(pre_match, sampled_copies()) >= 0.90, block_by_grammar)) {
                 if (draft_log_ != nullptr) {   // --draft-log: one line per skipped drafter launch (the K counter)
-                    std::fprintf(draft_log_, "K %d %d %d\n", pre_match, pre_k, max_window());
+                    char buf[64];
+                    const int n_ch = std::snprintf(buf, sizeof(buf), "K %d %d %d\n", pre_match, eff_k, max_window());
+                    if (n_ch > 0) rt_.write_draft_log(std::string_view(buf, (size_t) std::min<int>(n_ch, (int) sizeof(buf) - 1)));
                 }
                 after_launch();
                 return true;
@@ -396,24 +407,44 @@ public:
             return false;
         }
         n_draft_neural_ = n_draft_;
-        // Hybrid drafter -> suffix continuation: when confident drafts re-enter verbatim prompt text after an edit,
-        // extend the window up to max_window() - 1 using the suffix index.
-        if (rt_.sfx && ppl == nullptr && n_draft_ >= 4 && n_draft_ < max_window() - 1) {
-            double joint = 1.0;
-            for (int i = 0; i < n_draft_; ++i) joint *= (double) conf_[(size_t) i];
+        // Hybrid drafter -> suffix/bank continuation: when confident neural drafts re-enter verbatim text,
+        // extend using the suffix/EnvDraft index (up to max_greedy_lookup_window() - 1 when greedy; refine_drafts clips under grammar).
+        if (rt_.sfx && ppl == nullptr && n_draft_ >= 2 && !(conf_[0] > 1.5f)) {
             const bool sampled_req = !(req_sp.greedy || req_temperature <= 0.0f);
-            const bool allow_tail = !sampled_req ||
-                                    rt_.policy->window(conf_.data(), n_draft_neural_, /*causal=*/true) >=
-                                        std::min(n_draft_neural_ + 1, rt_.policy->max_t());
-            if (joint >= 0.60 && allow_tail) {
-                int tail_match = 0;
-                const int ext = rt_.sfx->propose_after(drafts_.data(), (size_t) n_draft_, max_window() - 1 - n_draft_,
-                                                       drafts_.data() + n_draft_, &tail_match);
-                if (ext > 0 && tail_match >= 6) {
-                    const float q = (float) rt_.policy->lookup_rate(tail_match, sampled_copies());
-                    for (int j = 0; j < ext; ++j) conf_[(size_t) (n_draft_ + j)] = q;
-                    n_draft_ += ext;
-                    hybrid_drafts_ = true;
+            const bool wide_ok = !sampled_req && !script_guard.on;
+            const int narrow_max = max_window() - 1;
+            int tail_cap = narrow_max;
+            if (wide_ok) {
+                const int64_t next_pos = p + a + 1;
+                const int own_lim = rt_.session().window_limit(next_pos);
+                int64_t next_room = runtime_.o.max_context - next_pos;
+                if (own_lim > 0) next_room = std::min<int64_t>(next_room, own_lim);
+                const int64_t avail = std::min<int64_t>(next_room, std::max<int64_t>(0, max_new - produced_n));
+                const int wide_max = std::min({max_greedy_lookup_window(), basalt::spec::DraftPolicy::kMaxT,
+                                               (int) drafts_.size(),
+                                               (int) std::min<int64_t>(avail, basalt::spec::DraftPolicy::kMaxT)}) - 1;
+                tail_cap = std::max(narrow_max, wide_max);
+            }
+            if ((wide_ok || n_draft_ >= 4) && n_draft_ < tail_cap) {
+                double joint = 1.0;
+                for (int i = 0; i < n_draft_; ++i) joint *= (double) conf_[(size_t) i];
+                const bool allow_tail = !sampled_req ||
+                                        rt_.policy->window(conf_.data(), n_draft_neural_, /*causal=*/true) >=
+                                            std::min(n_draft_neural_ + 1, rt_.policy->max_t());
+                if (joint >= 0.60 && allow_tail) {
+                    int tail_match = 0;
+                    int ext = rt_.sfx->propose_after(drafts_.data(), (size_t) n_draft_, tail_cap - n_draft_,
+                                                     drafts_.data() + n_draft_, &tail_match);
+                    if (ext > 0 && tail_match < basalt::spec::SuffixDrafter::LONG_ORDER) {
+                        if (tail_match < 6) ext = 0;
+                        else ext = std::min(ext, std::max(0, narrow_max - n_draft_));
+                    }
+                    if (ext > 0) {
+                        const float q = (float) rt_.policy->lookup_rate(tail_match, sampled_copies());
+                        for (int j = 0; j < ext; ++j) conf_[(size_t) (n_draft_ + j)] = q;
+                        n_draft_ += ext;
+                        hybrid_drafts_ = true;
+                    }
                 }
             }
         }
@@ -431,6 +462,7 @@ public:
     void shed_low() { rt_.shed_if_low(); }
     void stamp_loop_end() {}
     void decode_end() {
+        if (rt_.sfx) rt_.sfx->attach_bank(nullptr);
         if (draft_log_ != nullptr) std::fflush(draft_log_);   // the lines of this request reach the file when it ends
     }
 
@@ -487,7 +519,9 @@ private:
     uint64_t draws_ = 0;
     int forced_ = 0;   // the window's forced prompt rows before its emitted row
     bool own_drafts_ = false;
-    bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
+    bool hybrid_drafts_ = false;        // drafts_ contains a suffix/bank tail appended after neural drafts
+    bool window_wide_hybrid_ = false;   // current window runs a greedy wide hybrid tail beyond max_window()
+    int window_n_neural_ = 0;           // leading neural drafts in the current window
     bool drafter_before_ = false, drafter_after_ = false;   // the drafter ran before this round's window, after it
     std::vector<int32_t> drafts_, sbuf_;
     basalt::spec::WideCopy wide_copy_;   // how wide the request's copies go while it samples or a grammar holds it

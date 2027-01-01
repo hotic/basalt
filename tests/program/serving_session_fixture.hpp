@@ -35,8 +35,14 @@ struct Session final : basalt::model::ModelSession {
     int64_t between_min_rows_ = 0, burst_rows_ = 0;
     int max_win = 1, max_lookup = 1, max_greedy_lookup = 1;
     bool copy_drafts_on = false;
+    bool draft_enabled = false;
     int64_t limit_from = -1;
     int max_seen_window = 0;
+    int decode_windows = 0;
+    int draft_launches = 0;
+    int pending_drafts = 0;
+    int64_t pending_draft_pos = 0;
+    int64_t last_decode_pos = 0;
     int64_t step_tokens_ = basalt::model::kStepTokens;
     std::atomic<int> beside_calls{0};
     int64_t max_restore_positions = -1;
@@ -90,8 +96,42 @@ struct Session final : basalt::model::ModelSession {
         if (on_read) on_read();
         return result;
     }
+    Result draft_begin(int32_t, int64_t pos, int n) override {
+        if (!draft_enabled) return {Status::NotImplemented, ""};
+        ++draft_launches;
+        pending_drafts = std::max(0, n);
+        pending_draft_pos = pos;
+        return {};
+    }
+    Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override {
+        if (!draft_enabled) return {Status::NotImplemented, ""};
+        n = std::min(pending_drafts, max_n);
+        for (int i = 0; i < n; ++i) {
+            ids[i] = next_token ? next_token(pending_draft_pos + i) : 2;
+            conf[i] = 0.95f;
+        }
+        pending_drafts = 0;
+        return {};
+    }
+    Result decode_kept(ModelSession* const* ss, const int* kept, int count) override {
+        for (int i = 0; i < count; ++i) {
+            auto* s = static_cast<Session*>(ss[i]);
+            const int64_t pos = s->last_decode_pos + kept[i];
+            if (pos >= 0 && (size_t) pos < s->cells.size()) {
+                s->cells.resize((size_t) pos);
+                s->state = {};
+                for (int32_t tok : s->cells) {
+                    s->state.hash = step(s->state.hash, tok);
+                    ++s->state.position;
+                }
+            }
+        }
+        return {};
+    }
     Result decode_window(const basalt::model::DecodeRequest& r) override {
         if (r.pos > 0 && r.pos < whole_from) return {Status::Error, "the window needs rows left short"};
+        last_decode_pos = r.pos;
+        ++decode_windows;
         if (r.n_tokens > max_seen_window) max_seen_window = r.n_tokens;
         for (int i = 0; i < r.n_tokens; ++i) {
             const auto result = feed(r.tokens + i, 1, r.pos + i);
