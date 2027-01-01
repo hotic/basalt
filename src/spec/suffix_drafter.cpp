@@ -16,7 +16,6 @@ uint64_t mix(uint64_t x) {
     x *= 0xc4ceb9fe1a85ec53ull;
     return x ^ (x >> 33);
 }
-
 template <int N>
 uint64_t hash_gram(const std::array<int32_t, N>& k) {
     uint64_t h = 0x9E3779B97F4A7C15ull ^ (uint64_t) N;

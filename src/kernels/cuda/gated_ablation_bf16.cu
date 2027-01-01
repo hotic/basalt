@@ -1,7 +1,6 @@
 // src/kernels/cuda/gated_ablation_bf16.cu - BF16 and fused residual-add gated ablation kernels.
 #include "gated_ablation_common.cuh"
-
-#include <stdexcept>
+#include "basalt/throw.hpp"
 
 namespace basalt::kernels {
 namespace {
@@ -674,7 +673,7 @@ void launch_gated_ablation_bo_bf16(uint16_t* bo, const float4* params, const flo
         launch_pdl(gated_ablation_bo_bf16_generic_kernel, dim3((unsigned) T), dim3(kThreads), 0, stream,
                    bo, params, dir, det, state, token_gate, agg_cfg, agg_accum, site, (int) n_embd);
     }
-    if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("gated_ablation_bo_bf16: launch failed");
+    if (cudaPeekAtLastError() != cudaSuccess) basalt::throw_runtime("gated_ablation_bo_bf16: launch failed");
 }
 
 void launch_gated_ablation_add_bf16(uint16_t* x, float* bo, const float4* params, const float* dir, const float* det,
@@ -688,7 +687,7 @@ void launch_gated_ablation_add_bf16(uint16_t* x, float* bo, const float4* params
         launch_pdl(gated_ablation_add_bf16_generic_kernel, dim3((unsigned) T), dim3(kThreads), 0, stream,
                    x, bo, params, dir, det, state, token_gate, agg_cfg, agg_accum, site, (int) n_embd);
     }
-    if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("gated_ablation_add_bf16: launch failed");
+    if (cudaPeekAtLastError() != cudaSuccess) basalt::throw_runtime("gated_ablation_add_bf16: launch failed");
 }
 
 }  // namespace detail

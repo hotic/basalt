@@ -1,7 +1,6 @@
 // src/kernels/cuda/gated_ablation_fp32.cu - FP32 runtime-gated multi-axis directional ablation kernels.
 #include "gated_ablation_common.cuh"
-
-#include <stdexcept>
+#include "basalt/throw.hpp"
 
 namespace basalt::kernels {
 namespace {
@@ -338,7 +337,7 @@ void launch_gated_ablation_bo(float* bo, const float4* params, const float* dir,
         launch_pdl(gated_ablation_bo_generic_kernel, dim3((unsigned) T), dim3(kThreads), 0, stream,
                    bo, params, dir, det, state, token_gate, agg_cfg, agg_accum, site, (int) n_embd);
     }
-    if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("gated_ablation_bo: launch failed");
+    if (cudaPeekAtLastError() != cudaSuccess) basalt::throw_runtime("gated_ablation_bo: launch failed");
 }
 
 }  // namespace detail

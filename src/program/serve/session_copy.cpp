@@ -53,16 +53,17 @@ bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string
 
     // Reuse an existing host image before capturing the same source again.
     const uint64_t adapter = b == 0 && solo_out != nullptr ? solo_out->adapter : bs[(size_t) b].adapter;
+    const bool bga2 = b == 0 && solo_out != nullptr ? solo_out->bga2 : bs[(size_t) b].bga2;
     std::vector<int32_t> prompt = at->ids;
     prompt.push_back(0);   // matching leaves one token for the continuation
-    const auto match = conversations->best(prompt, at->imgs, adapter);
+    const auto match = conversations->best(prompt, at->imgs, adapter, bga2);
     std::optional<basalt::core::SavedConversation> image;
     if (match.tokens == pos) {
         conversations->note_hit(match.index);
         image.emplace(conversations->take(match.index));
         // Restoring a longer tail can require pages this shorter request was never admitted to use.
         if ((int64_t) image->live.ids.size() != pos) {
-            (void) conversations->put_back(std::move(*image), bs.size());
+            (void) conversations->put_back(std::move(*image), park_slots());
             image.reset();
         }
     }
@@ -83,6 +84,7 @@ bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string
         image->live = *at;
         image->checkpoints.push_back(*at);
         image->adapter = adapter;
+        image->bga2 = bga2;
         result = source.save_cells(image->kv, pos);
         if (!result.ok()) { e = result.message; return false; }
     }
@@ -92,7 +94,7 @@ bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string
     if (result.ok()) result = restore_running_from(at->state_a, pos);
     if (result.ok()) result = session().set_history(at->ids.data(), pos);
     // The source image stays immutable, including when the destination refuses it.
-    (void) conversations->put_back(std::move(*image), bs.size());
+    (void) conversations->put_back(std::move(*image), park_slots());
     conversations->limit_reuse(0);
     if (!result.ok()) { e = result.message; return false; }
     return true;

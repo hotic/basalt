@@ -6,6 +6,7 @@ import itertools
 import json
 import time
 import uuid
+from contextlib import closing
 
 from serve.api.grammar import GBNF_MAX_GROUP_DEPTH, REQUEST_KEY as GRAMMAR_KEY, gbnf_group_depth
 from serve.api.bga2 import REQUEST_KEY as BGA2_KEY
@@ -14,26 +15,32 @@ from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
 from serve.frontend import anthropic_to_messages, media_of
 from serve.api.openai import checked_n, finish_reason
 from serve.api.structured import anthropic_format, check_format
-from serve.prompt import CTX_SLACK, PromptText, primed
-from serve.protocol import InputStream, StreamingInput
+from serve.prompt import CTX_SLACK, PromptText, primed, replace_surrogates
+from serve.protocol import StreamingInput
 from serve.util.text import stop_strings
-from serve.handler_body import _checked_max_tokens
+from serve.handler_body import (BodyInputStream, JSON_MAX_DEPTH, _checked_max_tokens, _finite_float,
+                                _json_depth, _reject_constant)
 
 
 def stream_request(handler):
     """POST /v1/completions/stream's first NDJSON line as the request object, and the generator of the lines
     after it: the session (Service's run_stream) reads them as it runs, so the body is not read whole. BadBody
-    for a body that cannot be read; ValueError for a first line that is not a JSON object."""
+    for a body that cannot be read; ValueError for a first line that is not a JSON object, or one the walkers
+    that read it could not survive."""
     lines = handler._body_lines()
     first = next(lines, None)
     if first is None:
         raise ValueError("the request object is the body's first line")
     try:
-        req = json.loads(first)
+        req = json.loads(first, parse_float=_finite_float, parse_constant=_reject_constant)
     except ValueError:
         raise ValueError("the request line is not valid JSON") from None
+    except RecursionError:
+        raise ValueError("the request line nests too deeply") from None
     if not isinstance(req, dict):
         raise ValueError("send a JSON object")
+    if _json_depth(req) > JSON_MAX_DEPTH:
+        raise ValueError(f"the request line nests more than {JSON_MAX_DEPTH} levels deep")
     return req, lines
 
 
@@ -47,11 +54,15 @@ def _chunks_of(lines):
         if not line:
             continue
         try:
-            obj = json.loads(line)
+            obj = json.loads(line, parse_float=_finite_float, parse_constant=_reject_constant)
         except ValueError:
             raise ValueError("an input line is not valid JSON") from None
+        except RecursionError:
+            raise ValueError("an input line nests too deeply") from None
         if not isinstance(obj, dict):
             raise ValueError("an input line is a JSON object")
+        if _json_depth(obj) > JSON_MAX_DEPTH:
+            raise ValueError(f"an input line nests more than {JSON_MAX_DEPTH} levels deep")
         has_text, has_ids = "prompt" in obj, "prompt_tokens" in obj
         if has_text == has_ids:
             raise ValueError('an input line carries "prompt" (text) or "prompt_tokens" (ids), exactly one')
@@ -67,6 +78,11 @@ def _chunks_of(lines):
         own = dict(sampling) if sampling else None
         if obj.get("max_tokens") is not None:
             own = {**(own or {}), "max_new": _checked_max_tokens(obj, "max_tokens")}
+        elif own and own.get("max_new") is not None:
+            try:
+                _checked_max_tokens(own, "max_new")
+            except ValueError:
+                raise ValueError("sampling.max_new: expected an integer >= -1") from None
         yield StreamingInput(prompt, own)
 
 
@@ -92,8 +108,10 @@ class RawRoutes:
         if isinstance(schema, str):
             try:
                 schema = json.loads(schema)
-            except ValueError:
+            except (ValueError, RecursionError):    # a string nested deep enough overflows the decoder itself
                 raise ValueError("grammar_schema: a JSON object, or a string holding one") from None
+            if _json_depth(schema) > JSON_MAX_DEPTH:
+                raise ValueError(f"grammar_schema nests more than {JSON_MAX_DEPTH} levels deep")
         if not isinstance(schema, dict):
             raise ValueError("grammar_schema: a JSON object, or a string holding one")
         return {"kind": "json_schema", "schema": schema}
@@ -108,6 +126,13 @@ class RawRoutes:
         if tools or (isinstance(own, dict) and own.get("kind") == "tools"):
             raise ValueError("grammar, grammar_schema: a request cannot hold both tools and a grammar")
         return explicit
+
+    def _check_raw_sampling(self, s):
+        lo, hi = s.get("dynatemp_min"), s.get("dynatemp_max")
+        if _num(lo) and _num(hi) and float(lo) > float(hi):
+            raise ValueError("dynatemp_min must not exceed dynatemp_max")
+        checked_sampling(s)
+        self.svc.require_more_samplers(s)
 
     def _sampling_from_raw(self, req, kobold: bool) -> dict:
         """The raw APIs' sampling fields into the engine's sampling dict; checked_sampling validates it.
@@ -139,11 +164,7 @@ class RawRoutes:
                     temp = 1.0 if t is None else float(t)
                     s["dynatemp_min"] = max(0.0, temp - float(dr))
                     s["dynatemp_max"] = max(0.0, temp + float(dr))
-        lo, hi = s.get("dynatemp_min"), s.get("dynatemp_max")
-        if _num(lo) and _num(hi) and float(lo) > float(hi):
-            raise ValueError("dynatemp_min must not exceed dynatemp_max")
-        checked_sampling(s)
-        self.svc.require_more_samplers(s)
+        self._check_raw_sampling(s)
         # koboldcpp's field is singular, the horde's plural; both name the same thing
         order = g("samplers_order")
         if order is None:
@@ -200,15 +221,16 @@ class RawRoutes:
 
         def pieces():
             text = []
-            for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=self._session_id(req),
-                                            live=self.live, pin_session=self._pin_session()):
-                if kind == "piece":
-                    text.append(x)
-                    yield x, None
-                elif kind == "ping":
-                    yield None, None
-                elif kind == "done":
-                    yield None, (x, "".join(text))
+            with closing(self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=self._session_id(req),
+                                          live=self.live, pin_session=self._pin_session())) as inference:
+                for kind, x in inference:
+                    if kind == "piece":
+                        text.append(x)
+                        yield x, None
+                    elif kind == "ping":
+                        yield None, None
+                    elif kind == "done":
+                        yield None, (x, "".join(text))
 
         def chunk(text_piece, finish=None):
             return {"id": self.live.id, "object": "text_completion.chunk", "created": int(time.time()),
@@ -224,7 +246,7 @@ class RawRoutes:
                     tail = done
             d, full = tail
             stop_hit = d.get("stop_sequence")
-            body_text = prompt + full + suffix if echo and suffix else (prompt + full if echo else full)
+            body_text = prompt_text.body + full + prompt_text.tail if echo else full
             out = {"id": self.live.id, "object": "text_completion", "created": int(time.time()),
                    "model": self.svc.model,
                    "choices": [{"index": 0, "text": body_text, "finish_reason": finish_reason(d["finish"]),
@@ -232,11 +254,12 @@ class RawRoutes:
                    "usage": {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
                              "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}}
             return self._json(200, out)
-        stream_gen = primed(pieces(), prompt_text)
-        self._sse()
-        head = prompt if echo else ""                  # with echo the prompt leads the stream and the suffix closes it
-        tail = suffix if echo and suffix else ""
+        raw_gen = pieces()
+        stream_gen = primed(raw_gen, prompt_text)
+        head = prompt_text.body if echo else ""        # with echo the prompt leads the stream and the suffix closes it
+        tail = prompt_text.tail if echo else ""
         try:
+            self._sse()
             for piece, done in stream_gen:
                 if piece:
                     self.wfile.write(b"data: " + json.dumps(chunk(head + piece)).encode() + b"\n\n")
@@ -254,7 +277,11 @@ class RawRoutes:
                 self.wfile.flush()
         except OSError:
             cancel.set()
-            stream_gen.close()
+        finally:
+            try:
+                stream_gen.close()
+            finally:
+                raw_gen.close()
 
     def _completions_stream(self, req, lines):
         """POST /v1/completions/stream: a session whose input arrives as the body's lines - `req` is the first
@@ -276,20 +303,33 @@ class RawRoutes:
         self._take_turn(stream, prompt="")
         self.svc.load()
         cancel = self._client_cancel()
-        inp = InputStream()
-        self._start_body_feed(inp, _chunks_of(lines))
+
+        def check_override(merged):
+            # Chunks pass their fields straight to the engine, including ones outside the raw request's subset.
+            if merged.get("samplers_order") is None and merged.get("sampler_order") is not None:
+                merged = {**merged, "samplers_order": merged["sampler_order"]}
+            try:
+                self._check_raw_sampling(merged)
+            except (ValueError, OverflowError) as exc:
+                field = str(exc).partition(":")[0]
+                where = f"sampling.{field}" if field.isidentifier() and field in merged else "sampling"
+                raise ValueError(f"{where}: invalid or disabled sampler in input chunk") from None
+
+        inp = BodyInputStream(lambda line: next(_chunks_of((line,))))
         try:
+            self._start_body_feed(inp, (line for line in lines if line and not line.isspace()))
             gen = self.svc.run_stream(inp, max_new, sampling, cancel, session=self._session_id(req),
-                                      live=self.live, pin_session=self._pin_session())
+                                      live=self.live, pin_session=self._pin_session(),
+                                      check_override=check_override)
             if stream:
                 self._stream_session(gen, cancel)
             else:
                 self._json(200, self._session_answer(gen))
         finally:
             try:
-                inp.cancel()                              # the pump stops at its next push: the session is over
-            finally:
                 self._stop_body_feed()
+            finally:
+                inp.cancel()                              # discard and close the pending input spool
 
     def _stream_session(self, gen, cancel):
         """The session as SSE: {"chunk": i, "text": ...} per piece, {"chunk": i, "done": ...} at each chunk's
@@ -397,13 +437,11 @@ class RawRoutes:
         if not kobold_stream:
             text, done = collect()
             return self._json(200, {"results": [{"text": text + kept_stop(done)}]})
-        stream_gen = primed(
-            self.svc.run_raw(prompt_text, max_new, sampling, cancel,
-                             session=self._session_id(req), live=self.live, pin_session=self._pin_session()),
-            prompt_text,
-        )
-        self._sse()
+        raw_gen = self.svc.run_raw(prompt_text, max_new, sampling, cancel,
+                                   session=self._session_id(req), live=self.live, pin_session=self._pin_session())
+        stream_gen = primed(raw_gen, prompt_text)
         try:
+            self._sse()
             for kind, x in stream_gen:
                 if kind == "piece":
                     pieces.append(x)
@@ -417,7 +455,11 @@ class RawRoutes:
                 self.wfile.flush()
         except OSError:
             cancel.set()
-            stream_gen.close()
+        finally:
+            try:
+                stream_gen.close()
+            finally:
+                raw_gen.close()
 
     def _tokenize(self, req):
         """llama.cpp's /tokenize: the model's token ids for `content`, special-token text read as its token unless
@@ -427,7 +469,7 @@ class RawRoutes:
             raise ValueError("content: a string")
         if not isinstance(parse, bool):
             raise ValueError("parse_special: true or false")
-        self._json(200, {"tokens": self.svc.tok.encode(content, parse_special=parse)})
+        self._json(200, {"tokens": self.svc.tok.encode(replace_surrogates(content), parse_special=parse)})
 
     def _detokenize(self, req):
         """llama.cpp's /detokenize: the text of `tokens`, a list of the model's token ids."""

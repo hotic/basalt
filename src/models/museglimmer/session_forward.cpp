@@ -52,8 +52,9 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     if (positions)
         for (int i = 0; i < rows; ++i) min_pos = std::min<int64_t>(min_pos, positions[i]);
     const int64_t dma_prefix = m_.kv_host_vmm() ? host_dma_prefix(min_pos) : 0;
-    const uint64_t key = ((uint64_t) adapted_ << 63) | ((uint64_t) tree << 62) | ((uint64_t) use_blog << 61) |
-                         ((uint64_t) (dma_prefix >> 14) << 40) | ((uint64_t) head << 8) | (uint64_t) rows;
+    // Bit 39 separates borrowed-blog graphs without colliding with bits 40..61 (DMA bucket eviction mask).
+    const uint64_t key = ((uint64_t) adapted_ << 63) | ((uint64_t) tree << 62) | ((uint64_t) (dma_prefix >> 14) << 40) |
+                         ((uint64_t) use_blog << 39) | ((uint64_t) head << 8) | (uint64_t) rows;
     if (m_.cut().split()) {
         // A rejection can rewind the next window. Only trust the prefix before its first write.
         mirrored_ = std::min(mirrored_, min_pos);
@@ -74,17 +75,49 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     }
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
-    if (direct_.insert(key).second) {   // a shape's first window runs direct
+    if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
         body(rows, head, out, tree, dma_prefix);
         return check(err);
     }
+    auto sync_before_eviction = [&] {
+        const cudaError_t status = cudaStreamSynchronize(stream_);
+        if (status == cudaSuccess) return true;
+        err = std::string("museglimmer: graph eviction failed: ") + cudaGetErrorString(status);
+        return false;
+    };
+    // Keep only the active 16K DMA bucket's graphs when global KV is spilled so past buckets never pin VRAM.
+    if (m_.kv_host_vmm()) {
+        const uint64_t bucket = (uint64_t) (dma_prefix >> 14) & 0x3fffffull;
+        bool stale_bucket = false;
+        for (const auto& kv : graphs_)
+            if (((kv.first >> 40) & 0x3fffffull) != bucket) { stale_bucket = true; break; }
+        if (stale_bucket) {
+            if (!sync_before_eviction()) return false;
+            evict_graphs(bucket);
+        }
+    }
     core::CapturedGraph gr;
-    if (!gr.begin(stream_, err)) return false;
-    body(rows, head, out, tree, dma_prefix);
-    if (!gr.end(stream_, err)) return false;
-    if (!gr.launch(stream_, err)) return false;
-    graphs_.emplace(key, std::move(gr));
-    return check(err);
+    bool ok = gr.begin(stream_, err);
+    if (ok) {
+        body(rows, head, out, tree, dma_prefix);
+        ok = gr.end(stream_, err) && gr.launch(stream_, err);
+    }
+    if (ok) {
+        graphs_.emplace(key, std::move(gr));
+        return check(err);
+    }
+    if (gr.status() == cudaErrorMemoryAllocation) {   // the graph found no device memory and nothing ran: run the window direct
+        (void) cudaGetLastError();
+        if (!sync_before_eviction()) return false;
+        err.clear();
+        // Only single-card graphs can be live here. Keep all failed shapes direct for this request.
+        graphs_.clear();
+        direct_.clear();
+        nocapture_.insert(key);
+        body(rows, head, out, tree, dma_prefix);
+        return check(err);
+    }
+    return false;
 }
 
 bool Session::check(std::string& err) {
@@ -267,10 +300,11 @@ void stage_global_kv(Shared& x, const MuseGlimmerModel& m, const LayerShape& s, 
 // layer's
 constexpr int64_t kWarmKeys = 8192;
 
-void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree, int64_t dma_prefix, SplitGraph* share) {
+void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool tree, int64_t dma_prefix, SplitGraph* share,
+                     const int32_t* pos_override, float* dacc, float* const* tap_out, bool do_taps) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
-    const int32_t* pos = x.io + x.R;
+    const int32_t* pos = pos_override ? pos_override : (x.io + x.R);
     const int32_t* tree_pos = tree ? x.tree : nullptr;
     const bool async_stage = m_.kv_host_vmm() && x.kv_copy != nullptr && x.kv_stage_slots >= 2;
     const auto next_global = [&](int from) {
@@ -446,9 +480,14 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             else wg::norm_pack(x.x, fe.next_w, g_.rms_eps, E, rows, x.act, nullptr, st);
         }
         for (int j = 0; j < kTaps; ++j) {
-            if (kTapLayers[j] != l) continue;
-            if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);
-            else if (sh_->split->tap[(size_t) j]) bk::copy_from_mapped(sh_->split->tap[(size_t) j], x.x, (int64_t) rows * E, st);   // [split]
+            if (!do_taps || kTapLayers[j] != l) continue;
+            if (m_.card_of(l) == 0) {
+                if (dacc) drafter_tap_into(j, x.x, rows, x.draft.dact, dacc, x.draft.dtmp, x.ws, st);
+                else drafter_tap(j, x.x, rows);
+            } else {
+                float* dst = tap_out ? tap_out[(size_t) j] : sh_->split->tap[(size_t) j];
+                if (dst) bk::copy_from_mapped(dst, x.x, (int64_t) rows * E, st);   // [split]
+            }
         }
     }
 }
@@ -479,8 +518,9 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     sampling_ = sp;
     sp.row_offsets = offsets;
     bk::sample_tokens(head_logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
-    if (cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
-        err = "the pick failed";
+    if (const cudaError_t ce = cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st);
+        ce != cudaSuccess) {
+        err = std::string("pick copy: ") + cudaGetErrorString(ce);
         return nullptr;
     }
     return pick_h_;

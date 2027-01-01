@@ -4,6 +4,8 @@
 #include "state.hpp"
 #include "basalt/kernels/gated_ablation.hpp"
 
+#include <sstream>
+
 namespace basalt::program::serve {
 
 const std::vector<int32_t>* Runtime::idle_ids(int b) const {
@@ -13,7 +15,8 @@ const std::vector<int32_t>* Runtime::idle_ids(int b) const {
     return bs[(size_t) b].cached && !bs[(size_t) b].ids.empty() ? &bs[(size_t) b].ids : nullptr;
 }
 
-std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& prompt, bool media, int want_bga2) const {
+std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& prompt, bool media,
+                                                   uint64_t want_adapter, int want_bga2) const {
     std::vector<SlotMeet> out(bs.size());
     const auto bytes = [this](int32_t id) { return token_bytes(id); };
     const int64_t n = (int64_t) prompt.size();
@@ -22,27 +25,31 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
     for (size_t b = 0; b < bs.size(); ++b) {
         const std::vector<int32_t>* h = idle_ids((int) b);
         if (h == nullptr) continue;
+        out[b].held = (int64_t) h->size();
+        const bool solo0 = b == 0 && slot0_solo() && live_ok && !live.empty();
+        // A slot holding another adapter or bga2 mode's KV cannot be restored for this request: keep `held` real
+        // (so pick_slot avoids evicting it when another slot is free) but report match 0.
         if (filter_bga2) {
-            const bool slot_bga2 = (b == 0 && slot0_solo() && live_ok && !live.empty()) ? bga2_cached : bs[b].bga2;
+            const bool slot_bga2 = solo0 ? solo_bga2() : bs[b].bga2;
             if (slot_bga2 != (want_bga2 != 0)) continue;
         }
-        out[b].held = (int64_t) h->size();
+        const uint64_t slot_ad = solo0 ? solo_adapter() : bs[b].adapter;
+        if (slot_ad != want_adapter) continue;
         const int64_t shared = shared_start(prompt.data(), n, h->data(), (int64_t) h->size());
         int64_t match = slot_cover(prompt.data(), n, h->data(), (int64_t) h->size(), shared,
                                    !media && text_tokenizer_note.empty(), bytes);
-        const bool solo0 = b == 0 && slot0_solo() && live_ok && !live.empty();
         const auto& himgs = solo0 ? live_imgs : bs[b].imgs;
-        if (media && first_media >= 0 && himgs.empty() && text_tokenizer_note.empty() && match < n - 1) {
+        if (media && first_media >= 0 && text_tokenizer_note.empty() && match < n - 1) {
             const HeldMeet m = meet_held(prompt.data(), n, h->data(), (int64_t) h->size(), true, bytes);
-            if (respell_before_media(m, first_media) &&
-                !respell_introduces_pad(h->data(), shared, m, o.image_pad_id, o.video_pad_id))
+            if (respell_keeps_pads(prompt.data(), h->data(), m, !himgs.empty(), o.image_pad_id, o.video_pad_id))
                 match = std::max(match, std::min(m.held, n - 1));
         }
         // a checkpoint the prompt continues: the slot's canonical history, past the reply the model wrote in tokens
         // the client never sends back (its thinking), so the ids part but the bytes of the reply do not.  Counted only
         // inside what the slot's ids share, so a system prompt both conversations start with names neither.
         const auto& cks = solo0 ? checks : bs[b].checks;
-        for (const ConvCheckpoint& c : cks) {
+        for (auto it = cks.rbegin(); it != cks.rend(); ++it) {
+            const ConvCheckpoint& c = *it;
             const int64_t cl = (int64_t) c.ids.size();
             // a prompt that parts from the conversation inside a message is another version of it: where its start can be
             // copied into another slot, it names this one no more than a shared system prompt does, and both are kept
@@ -50,8 +57,16 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
             if (cl > match && cl <= shared && cl < n &&
                 basalt::core::conversation_ids_equal(c.ids.data(), c.ids.size(), prompt.data()))
                 match = cl;
+            // the restore respells a reply sent back in other tokens against the slot's checkpoints too
+            // (Request::respell_prompt): the slot meets the prompt there, not only at the ids before that reply
+            else if (cl > match && cl > shared && shared > 0 && !media && c.imgs.empty() &&
+                     text_tokenizer_note.empty()) {
+                const HeldMeet m = meet_held(prompt.data(), n, c.ids.data(), cl, true, bytes);
+                if (m.respelled() && respell_cap(respell_grown(m, n), n, 1, slot_context((int) b), false) > 0)
+                    match = cl;
+            }
         }
-        out[b].match = match;
+        out[b].match = n > 0 ? std::min(match, n - 1) : 0;
         out[b].turn = !media && match > 0 && match < out[b].held &&
                       (basalt::core::conversation_keeps_latest_turn(cks, match) ||
                        basalt::core::conversation_keeps_anchor(cks, match));
@@ -127,6 +142,29 @@ void Runtime::drain_partial_releases() {
     }
 }
 
+// The adapter whose slots a PMATCH line's request can go on in, as its GEN line resolves the name: without one it is the
+// engine's unnamed adapter, where it has one. A decode-only vector's prompts are the base model's.
+uint64_t Runtime::match_adapter(const std::string& words) {
+    std::istringstream rest(words);
+    std::string tok, name;
+    while (rest >> tok)
+        if (tok.rfind("adapter=", 0) == 0) name = tok.substr(8);
+    bool known = false;
+    const uint64_t id = adapter_id(name, known);
+    if (!known) return kNoAdapter;
+    return adapter_decode_only(id) ? 0 : id;
+}
+
+int Runtime::match_bga2(const std::string& words) {
+    std::istringstream rest(words);
+    std::string tok;
+    while (rest >> tok)
+        if (tok.rfind("bga2=", 0) == 0) return std::atoi(tok.c_str() + 5) != 0 ? 1 : 0;
+    if (basalt::kernels::gated_ablation().loaded())
+        return basalt::kernels::gated_ablation_default_gate() ? 1 : 0;
+    return -1;
+}
+
 void Runtime::prompt_command(const std::string& cmd) {
     if (cmd.rfind("PFREE ", 0) == 0) {
         prompt_free_input(cmd);
@@ -134,7 +172,9 @@ void Runtime::prompt_command(const std::string& cmd) {
         return;
     }
     drain_partial_releases();
-    const uint64_t handle = std::strtoull(cmd.c_str() + 6, nullptr, 10);
+    char* end = nullptr;
+    const uint64_t handle = std::strtoull(cmd.c_str() + 6, &end, 10);
+    const uint64_t want_adapter = match_adapter(end);
     HeldPrompt p;
     {
         std::lock_guard<std::mutex> lk(gent_mu);
@@ -146,13 +186,9 @@ void Runtime::prompt_command(const std::string& cmd) {
         }
         p = it->second;
     }
-    int want_bga2 = -1;
-    if (const size_t bp = cmd.find("bga2="); bp != std::string::npos)
-        want_bga2 = std::atoi(cmd.c_str() + bp + 5) != 0 ? 1 : 0;
-    else if (basalt::kernels::gated_ablation().loaded())
-        want_bga2 = basalt::kernels::gated_ablation_default_gate() ? 1 : 0;
+    const int want_bga2 = match_bga2(end);
     std::string reply = "PMATCH " + std::to_string((unsigned long long) handle);
-    for (const SlotMeet& m : slot_meets(p.ids, p.media, want_bga2))
+    for (const SlotMeet& m : slot_meets(p.ids, p.media, want_adapter, want_bga2))
         reply += " " + std::to_string((long long) m.match) + ":" + std::to_string((long long) m.held) +
                  (m.turn ? ":turn" : "");
     std::printf("%s\n", reply.c_str());
@@ -160,7 +196,10 @@ void Runtime::prompt_command(const std::string& cmd) {
 }
 
 void Runtime::left_command(const std::string& cmd) {
-    const uint64_t handle = std::strtoull(cmd.c_str() + 5, nullptr, 10);
+    char* end = nullptr;
+    const uint64_t handle = std::strtoull(cmd.c_str() + 5, &end, 10);
+    const uint64_t want_adapter = match_adapter(end);
+    const int want_bga2 = match_bga2(end);
     HeldPrompt p;
     {
         std::lock_guard<std::mutex> lk(gent_mu);
@@ -169,8 +208,9 @@ void Runtime::left_command(const std::string& cmd) {
         p = it->second;
     }
     int64_t held = 0;
-    for (const SlotMeet& m : slot_meets(p.ids, p.media)) held = std::max(held, m.match);
-    if (conversations && !p.media) held = std::max(held, conversations->best(p.ids, {}, 0).tokens);
+    for (const SlotMeet& m : slot_meets(p.ids, p.media, want_adapter, want_bga2)) held = std::max(held, m.match);
+    if (conversations && !p.media && want_adapter != kNoAdapter)
+        held = std::max(held, conversations->best(p.ids, {}, want_adapter, want_bga2 > 0).tokens);
     std::printf("LEFT %llu %lld\n", (unsigned long long) handle, (long long) held);
     std::fflush(stdout);
 }

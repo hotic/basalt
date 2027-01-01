@@ -1,4 +1,6 @@
 // src/program/serve/request_finish.cpp - request complete operations.
+#include "err_line.hpp"
+#include "basalt/log_text.hpp"
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
@@ -169,7 +171,7 @@ Flow Request::complete() {
     std::fflush(stdout);
     // Drain the main adaptive pipeline once the reply is out. A peer refill can still own an unpublished slot.
     if (!tiers_settle()) {
-        std::printf("ERR an adaptive refill failed\n");
+        emit_err("an adaptive refill failed");
         return Flow::error;
     }
     if (!runtime_.batch_on()) runtime_.stats_peer_slots();
@@ -302,6 +304,7 @@ Flow Request::complete() {
                 sb.x = -1;
             }
             sb.idle_busy = runtime_.busy_now();
+            sb.idle_decode_busy = runtime_.decode_busy_s;
             sb.idle_wall = Clock::now();
             if (sb.cached) sb.checks = std::move(runtime_.checks);
             if (sb.cached && !slot_draft_keep(slot_b)) {
@@ -312,11 +315,12 @@ Flow Request::complete() {
     }
     if (in_slot) {   // the solo session and its bookkeeping again
         if (!leave_in_slot()) {
-            std::printf("ERR %s\n", runtime_.err.c_str());
+            emit_err("%s", runtime_.err.c_str());
             return Flow::error;
         }
     } else {
         runtime_.solo_idle_busy = runtime_.busy_now();
+        runtime_.solo_idle_decode_busy = runtime_.decode_busy_s;
         runtime_.solo_idle_wall = Clock::now();
     }
     if (!in_batch) {   // a request that goes on in a batch slot: the slot's end prints its summary

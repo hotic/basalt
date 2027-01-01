@@ -2,6 +2,7 @@
 #include "basalt/kernels/gated_ablation.hpp"
 #include "gated_ablation_common.cuh"
 #include "basalt/log.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -15,7 +16,6 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
-#include <stdexcept>
 
 namespace basalt::kernels {
 namespace {
@@ -800,7 +800,7 @@ void gated_ablation_bo(float* bo, int64_t layer, int half, int64_t T, int64_t n_
     if (T <= 0 || g_reload_poisoned.load(std::memory_order_acquire) || !g_abl.covers(layer, half)) return;
     const DevTables& t = g_dev[cur_device()];
     if (t.params == nullptr || t.dir == nullptr || t.state == nullptr) {
-        throw std::runtime_error("gated_ablation_bo: tables not replicated on this device");
+        basalt::throw_runtime("gated_ablation_bo: tables not replicated on this device");
     }
     const int site = (int) (2 * layer + half);
     detail::launch_gated_ablation_bo(bo, t.params, t.dir, t.det, t.state, token_gate, t.agg_cfg, t.agg_accum,
@@ -813,7 +813,7 @@ void gated_ablation_bo_bf16(uint16_t* bo, int64_t layer, int half, int64_t T, in
     if (T <= 0 || g_reload_poisoned.load(std::memory_order_acquire) || !g_abl.covers(layer, half)) return;
     const DevTables& t = g_dev[cur_device()];
     if (t.params == nullptr || t.dir == nullptr || t.state == nullptr) {
-        throw std::runtime_error("gated_ablation_bo_bf16: tables not replicated on this device");
+        basalt::throw_runtime("gated_ablation_bo_bf16: tables not replicated on this device");
     }
     const int site = (int) (2 * layer + half);
     detail::launch_gated_ablation_bo_bf16(bo, t.params, t.dir, t.det, t.state, token_gate, t.agg_cfg, t.agg_accum,
@@ -825,7 +825,7 @@ void gated_ablation_add_bf16(uint16_t* x, float* bo, int64_t layer, int half, in
     if (T <= 0) return;
     const DevTables& t = g_dev[cur_device()];
     if (t.params == nullptr || t.dir == nullptr || t.state == nullptr) {
-        throw std::runtime_error("gated_ablation_add_bf16: tables not replicated on this device");
+        basalt::throw_runtime("gated_ablation_add_bf16: tables not replicated on this device");
     }
     const int site = (int) (2 * layer + half);
     detail::launch_gated_ablation_add_bf16(x, bo, t.params, t.dir, t.det, t.state, token_gate, t.agg_cfg, t.agg_accum,

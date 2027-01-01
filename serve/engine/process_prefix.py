@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass, field
 
 from serve.engine.errors import EngineDied, EngineError
+from serve.api.bga2 import REQUEST_KEY as BGA2_KEY
 from serve.prompt import ADAPTER_KEY, REPLY_KEY
 
 
@@ -37,8 +38,10 @@ def prefix_key(sampling, embeddings, session, pin_session):
         else:
             media = digest.digest()
     adapter = sampling.get(ADAPTER_KEY) or ""
+    raw_bga2 = sampling.get(BGA2_KEY)
+    bga2 = raw_bga2 if (type(raw_bga2) is int and raw_bga2 in (0, 1)) else None
     thinking = tuple(str(sampling.get(k)) for k in ("thinking_temperature", "think_close", "think_close_seq", REPLY_KEY))
-    return session, bool(pin_session), adapter, thinking, media
+    return session, bool(pin_session), adapter, bga2, thinking, media
 
 
 class EnginePrefixes:
@@ -138,7 +141,9 @@ class EnginePrefixes:
         with lock:
             handle, size, born = self._hold_prompt(ids, embeddings, expected_gen=expected_gen)
             held = {"handle": handle, "gen": born}
-            self._ask_left(held, size)
+            raw_bga2 = (sampling or {}).get(BGA2_KEY)
+            bga2 = raw_bga2 if (type(raw_bga2) is int and raw_bga2 in (0, 1)) else None
+            self._ask_left(held, size, (sampling or {}).get(ADAPTER_KEY), bga2)
             if self.batch < 2 or minimum <= 0 or size <= minimum:
                 return held, size
             try:

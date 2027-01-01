@@ -54,6 +54,12 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
         const DevTensor* wkv = T(l, "attn_kv_a_mqa.weight");
         const DevTensor* wgate = (phases & kOutput) ? T(l, "attn_gate.weight") : nullptr;
         if (win(R) && q8p_pair(wqa, wkv)) {
+            // The gate reads the same quantized input. Use its prefetched rows before
+            // the other attention projections can displace them from L2.
+            if (wgate) {
+                gemm_n(wgate, gate_, H * g_.v_dim, R);
+                gate_done = true;
+            }
             q8p_mmvq_pair(wqa, wkv, xq_n_, qa_, g_.q_lora, kvraw_, rank + g_.rope_dim, E, R);
             bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
             gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
@@ -225,7 +231,8 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
         mul_sigmoid_q8_planes(gate_, vout_, R, H * g_.v_dim, mmq_xq_, stream_);
         q8::gemm(static_cast<const int8_t*>(wout->ptr), q8_sc_get(wout, H * g_.v_dim, E),
                  E, H * g_.v_dim, mmq_xq_, R, attn_raw_, E, q8::Epilogue::Store, stream_);
-    } else {
+    } else if (!(win(R) && !diag(l) && wout->q8_planes && !wout->q8_planes_total &&
+                 try_output_q8(wout->ptr, gate_, vout_, q8_, attn_raw_, R, H * g_.v_dim, E, stream_))) {
         mul_sigmoid(gate_, vout_, R * H * g_.v_dim, stream_);
         if (diag(l)) dump("attn_gated-" + std::to_string(l), vout_, (int64_t) R * H * g_.v_dim);
         gemm(wout, vout_, attn_raw_, H * g_.v_dim, E, R);

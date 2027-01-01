@@ -3,6 +3,16 @@ from __future__ import annotations
 
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.prompt import CTX_SLACK, overflow_error
+from serve.service_core import WRAP_SOFT_MAX, pass_effective
+
+
+def at_text_boundary(parser, detok) -> bool:
+    """A pass can end between complete characters and tags. A parser must keep trimmable gaps out of buf."""
+    return not parser.buf and not detok.pending()
+
+
+def can_close_thinking(parser, detok) -> bool:
+    return parser.state == "reasoning" and at_text_boundary(parser, detok)
 
 
 def phase_sampling(sampling, thinking: bool, in_thinking: bool):
@@ -64,6 +74,17 @@ class ThinkWatch:
 class ServiceThink:
     """Service's thinking control inside a run: what a pass settles and how the thinking is closed."""
 
+    def _wrap_at_budget(self, soft, capped, pass_last0, cap, max_new, n, seg_len, rest_of_ctx) -> bool:
+        """Close immediately if little answer room remains. Otherwise let the engine finish its window."""
+        if capped or soft is None:
+            return True
+        _, live_room, _ = pass_effective(self.engine, pass_last0, cap, max_new, n, seg_len,
+                                         rest_of_ctx=rest_of_ctx, live=True)
+        if live_room - self.wrap_up_cost() < 2 * WRAP_SOFT_MAX:
+            return True
+        soft.set()
+        return False
+
     def _settle_text_cap(self, ids, thinking, max_new, cap, n_pass0, budget, budget_ready, budget_asked):
         """The engine settles a text prompt's output cap before its first token. It answers with the cap of this pass:
         only a number below what the pass asked for is a clip (the context's room), and it lowers the total. A pass
@@ -85,8 +106,10 @@ class ServiceThink:
         if ids.clip:
             ctx_now = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
             room = ctx_now - CTX_SLACK - ids.n
-            if room >= 1:
-                max_new = min(max_new, n_pass0 + room)
+            if room >= 1 and n_pass0 + room < max_new:
+                max_new = n_pass0 + room
+                if thinking and budget_ready:
+                    budget, budget_ready = budget_asked, False
         return max_new, cap, budget, budget_ready
 
     def _continuation(self, *, ended_thinking, wrap, resumed, quoted, force, room_left, parser, tail, n, thought,
@@ -145,7 +168,9 @@ class ServiceThink:
         else:
             # the thinking closed itself: the call opens after the blank line the template puts
             # before a call (or after closing an open block on a block-structured dialect)
-            if (self.dialect.thinks_in_blocks or self.dialect.closes_message_for_call) and parser.state == "content":
+            if ((self.dialect.thinks_in_blocks or self.dialect.closes_message_for_call)
+                    and (parser.state == "content"
+                         or getattr(parser, "unmatched_empty_call", lambda: False)())):
                 close_ids = self.tok.encode(self.dialect.reasoning_close, parse_special=True)
                 close_n = len(close_ids)
                 extra = close_ids + self.tok.encode(force, parse_special=True)
